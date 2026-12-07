@@ -18,7 +18,7 @@ export default function LiveProgress({ runId, onComplete }: LiveProgressProps) {
   const [currentServer, setCurrentServer] = useState<string>('');
   const [currentSuite, setCurrentSuite] = useState<string>('');
   const [currentTest, setCurrentTest] = useState<string>('');
-  const [stats, setStats] = useState({ total: 0, passed: 0, failed: 0 });
+  const [stats, setStats] = useState({ total: 0, passed: 0, failed: 0, skipped: 0 });
   const [done, setDone] = useState(false);
   const logRef = useRef<HTMLDivElement>(null);
 
@@ -50,6 +50,7 @@ export default function LiveProgress({ runId, onComplete }: LiveProgressProps) {
               total: prev.total + 1,
               passed: prev.passed + (status === 'passed' ? 1 : 0),
               failed: prev.failed + (status === 'failed' ? 1 : 0),
+              skipped: prev.skipped + (status === 'skipped' ? 1 : 0),
             }));
             break;
           }
@@ -76,7 +77,9 @@ export default function LiveProgress({ runId, onComplete }: LiveProgressProps) {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: 'smooth' });
   }, [events]);
 
-  const pct = stats.total > 0 ? Math.round((stats.passed / stats.total) * 100) : 0;
+  // Skipped tests didn't run, so they don't count toward the pass rate.
+  const ran = stats.total - stats.skipped;
+  const pct = ran > 0 ? Math.round((stats.passed / ran) * 100) : 0;
 
   return (
     <div className="space-y-4">
@@ -98,6 +101,7 @@ export default function LiveProgress({ runId, onComplete }: LiveProgressProps) {
         <div className="flex gap-4 text-sm">
           <span className="text-emerald-400">{stats.passed} passed</span>
           <span className="text-red-400">{stats.failed} failed</span>
+          <span className="text-zinc-500">{stats.skipped} skipped</span>
           <span className="text-zinc-400">{stats.total} total</span>
         </div>
       </div>
@@ -156,7 +160,7 @@ function EventLine({ event }: { event: ProgressEvent }) {
     case 'test:end': {
       const status = (d as Record<string, unknown>).status as string;
       const color = status === 'passed' ? 'text-emerald-400' : status === 'failed' ? 'text-red-400' : 'text-zinc-400';
-      return <span className={color}>{status === 'passed' ? '\u2713' : '\u2717'} {(d as Record<string, unknown>).testName as string}</span>;
+      return <span className={color}>{status === 'passed' ? '\u2713' : status === 'skipped' ? '\u2013' : '\u2717'} {(d as Record<string, unknown>).testName as string}</span>;
     }
     case 'run:end':
       return <span className="text-emerald-300 font-bold">Run complete</span>;

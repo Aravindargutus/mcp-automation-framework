@@ -11,6 +11,7 @@
  */
 import type { MCPTransport } from '../transport/types.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { ToolCallBlockedError } from '../suite/schema/tool-safety.js';
 
 export interface RawResponse {
   message: JSONRPCMessage | null;
@@ -27,7 +28,17 @@ export class RawMCPClient {
   private messageHandler: ((msg: JSONRPCMessage) => void) | null = null;
   private closeHandler: ((code?: number, signal?: string) => void) | null = null;
 
+  /** Optional policy: returns false for tools/call targets that must not be sent. */
+  private toolCallPolicy: ((toolName: string) => boolean) | undefined;
+  /** Every tools/call the policy refused, in order. */
+  readonly blockedToolCalls: string[] = [];
+
   constructor(private transport: MCPTransport) {}
+
+  /** Install (or clear, with undefined) the tools/call safety policy. */
+  setToolCallPolicy(policy: ((toolName: string) => boolean) | undefined): void {
+    this.toolCallPolicy = policy;
+  }
 
   /**
    * Attach event handlers to the transport.
@@ -85,8 +96,16 @@ export class RawMCPClient {
    */
   async sendRaw(message: unknown, timeoutMs = 120_000): Promise<RawResponse> {
     const startTime = Date.now();
-    const msgAny = message as Record<string, unknown>;
-    const id = msgAny.id;
+
+    // Safety gate: every tools/call passes through here, whichever helper sent it.
+    const blocked = this.findBlockedToolCall(message);
+    if (blocked !== null) {
+      return { message: null, error: new ToolCallBlockedError(blocked), durationMs: 0 };
+    }
+
+    const id = message !== null && typeof message === 'object'
+      ? (message as Record<string, unknown>).id
+      : undefined;
 
     // If it's a notification (no id), just send without waiting
     if (id === undefined || id === null) {
@@ -137,11 +156,31 @@ export class RawMCPClient {
    * Send a JSON-RPC notification (no id, no response expected).
    */
   async sendNotification(method: string, params?: unknown): Promise<void> {
-    await this.transport.send({
-      jsonrpc: '2.0',
-      method,
-      params: params ?? {},
-    } as JSONRPCMessage);
+    const message = { jsonrpc: '2.0', method, params: params ?? {} };
+    // A blocked notification is simply not sent (it's recorded in blockedToolCalls).
+    if (this.findBlockedToolCall(message) !== null) return;
+    await this.transport.send(message as JSONRPCMessage);
+  }
+
+  /**
+   * Check a message (or every element of a JSON-RPC batch) against the
+   * tools/call policy. Records and returns the first refused tool name, or null.
+   */
+  private findBlockedToolCall(message: unknown): string | null {
+    if (!this.toolCallPolicy) return null;
+    const messages = Array.isArray(message) ? message : [message];
+    for (const m of messages) {
+      if (m === null || typeof m !== 'object') continue;
+      const msg = m as Record<string, unknown>;
+      if (msg.method !== 'tools/call') continue;
+      const params = msg.params as Record<string, unknown> | null | undefined;
+      const toolName = params && typeof params === 'object' ? params.name : undefined;
+      if (typeof toolName === 'string' && !this.toolCallPolicy(toolName)) {
+        this.blockedToolCalls.push(toolName);
+        return toolName;
+      }
+    }
+    return null;
   }
 
   /**

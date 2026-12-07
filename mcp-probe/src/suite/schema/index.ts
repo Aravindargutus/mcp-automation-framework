@@ -21,6 +21,8 @@ export class SchemaSuite implements TestSuite {
   description = 'Schema validation, input fuzzing, and documentation quality checks';
   tags = ['schema'];
 
+  constructor(private readonly allowWriteFuzzing = false) {}
+
   isApplicable(discovered: DiscoveredServer): boolean {
     return discovered.tools.length > 0 || discovered.resources.length > 0 || discovered.prompts.length > 0;
   }
@@ -37,7 +39,7 @@ export class SchemaSuite implements TestSuite {
       tests.push(this.createDocumentationTest(tool));
 
       // Input fuzzing (for safe-to-fuzz tools)
-      if (isSafeToFuzz(tool, serverConfig.toolSafety)) {
+      if (isSafeToFuzz(tool, serverConfig.toolSafety, this.allowWriteFuzzing)) {
         tests.push(...this.createFuzzTests(tool));
       }
 

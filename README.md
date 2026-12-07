@@ -163,6 +163,8 @@ npm run dev
 # Open http://localhost:3000
 ```
 
+The dashboard can start local commands (stdio servers) and stores credentials, so it is locked to this machine: it listens on `127.0.0.1` only, its API refuses requests whose `Host` isn't a loopback name, and it refuses changes coming from any other website. To reach it under another hostname, set `MCP_PROBE_ALLOWED_HOSTS` (comma-separated). Test runs only use servers saved on the **Servers** page.
+
 1. Go to **Servers** and add your MCP server (stdio or HTTP endpoint)
 2. Return to the **Dashboard** and click **Test All Servers**
 3. Watch results stream in real-time
@@ -327,7 +329,7 @@ defaults:
     test: 300000
   maxConcurrent: 5
   maxOutputBytes: 1048576
-  allowWriteFuzzing: false
+  allowWriteFuzzing: false   # see "Tool safety" below
 
 # Report output
 output:
@@ -342,6 +344,10 @@ llmJudge:
   model: claude-sonnet-4-20250514
   maxTokens: 1024
 ```
+
+#### Tool safety
+
+The test suites only **call** tools classified as read-only. A tool counts as read-only when its name looks like a read (`get_*`, `list_*`, `search_*`, ...), or you list it under `toolSafety.readOnly`. Tools that look like writes, tools the server marks `destructiveHint: true`, and anything unclear are never called; tests that would call them are reported as **skipped** with the reason. Set `defaults.allowWriteFuzzing: true` only for a disposable test server: it lets every suite, including LLM-driven ones, call any tool. The opt-in `workflow` suite is the exception: enabling it is itself the opt-in to create/update/delete runs, and its cleanup only deletes records that run created.
 
 ### Authentication Types
 
