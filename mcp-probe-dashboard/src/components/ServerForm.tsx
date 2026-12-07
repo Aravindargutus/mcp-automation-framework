@@ -528,7 +528,7 @@ export default function ServerForm({ initial, onSave, onCancel }: ServerFormProp
                 className="input-field"
                 value={oauthAuthUrl}
                 onChange={(e) => setOauthAuthUrl(e.target.value)}
-                placeholder="https://accounts.zoho.com/oauth/v2/auth"
+                placeholder="https://auth.example.com/oauth/authorize"
               />
             </Field>
             <Field label="Token URL">
@@ -536,7 +536,7 @@ export default function ServerForm({ initial, onSave, onCancel }: ServerFormProp
                 className="input-field"
                 value={oauthTokenUrl}
                 onChange={(e) => setOauthTokenUrl(e.target.value)}
-                placeholder="https://accounts.zoho.com/oauth/v2/token"
+                placeholder="https://auth.example.com/oauth/token"
               />
             </Field>
             <Field label="Client ID">
@@ -544,7 +544,7 @@ export default function ServerForm({ initial, onSave, onCancel }: ServerFormProp
                 className="input-field"
                 value={oauthClientId}
                 onChange={(e) => setOauthClientId(e.target.value)}
-                placeholder="1000.XXXXXXX"
+                placeholder="your-client-id"
               />
             </Field>
             <Field label="Client Secret">
@@ -569,7 +569,7 @@ export default function ServerForm({ initial, onSave, onCancel }: ServerFormProp
                 className="input-field"
                 value={oauthScopes}
                 onChange={(e) => setOauthScopes(e.target.value)}
-                placeholder="ZohoSheet.dataAPI.READ ZohoSheet.dataAPI.UPDATE"
+                placeholder="read write"
               />
             </Field>
             <button

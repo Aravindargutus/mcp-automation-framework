@@ -1,7 +1,7 @@
 /**
  * Schema-Aware Arg Builder — recursively fills ONLY required fields from JSON Schema.
  *
- * CRITICAL RULE: Never fill optional fields. Zoho APIs change validation
+ * CRITICAL RULE: Never fill optional fields. Some APIs change validation
  * behavior when optional params are present vs absent.
  *
  * Context hints allow callers to provide domain-specific values for known

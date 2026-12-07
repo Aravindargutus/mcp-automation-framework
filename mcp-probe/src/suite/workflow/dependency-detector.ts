@@ -221,7 +221,7 @@ export function buildDependencyEdges(classifications: ToolClassification[]): Dep
  * actually accepts that entity name (e.g., only tools with "Leads" in their
  * enum go into the Leads group).
  *
- * @param productPrefix Optional product prefix (e.g., "ZohoWorkdrive") used
+ * @param productPrefix Optional product prefix (e.g., "AcmeDrive") used
  *   to name the fallback group when tools have no entity hint.
  */
 export function groupByEntity(

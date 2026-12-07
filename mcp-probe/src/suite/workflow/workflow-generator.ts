@@ -121,7 +121,7 @@ export function generateWorkflows(
 
   // Sort entities using topological ordering based on entity dependency graph.
   // This ensures producers (entities that provide IDs) run before consumers
-  // (entities that need those IDs). For hierarchical APIs like Zoho Projects:
+  // (entities that need those IDs). For hierarchical APIs like a project-management API:
   //   Portal (list-only) → Project (CRUD, needs portal_id) → Task (CRUD, needs project_id)
   //
   // Uses schema-driven profiles when available for precise dependency detection,

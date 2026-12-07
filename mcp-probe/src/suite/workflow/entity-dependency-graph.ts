@@ -5,7 +5,7 @@
  * a directed acyclic graph (DAG) of entity dependencies and uses Kahn's
  * algorithm for topological sorting.
  *
- * For hierarchical REST APIs like Zoho Projects:
+ * For hierarchical REST APIs like a project-management API:
  *   Portal (list-only) → Project (CRUD, needs portal_id) → Task (CRUD, needs portal_id + project_id)
  *
  * The topological sort ensures Portals run before Projects, Projects before Tasks, etc.

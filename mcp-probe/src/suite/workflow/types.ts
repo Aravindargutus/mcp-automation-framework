@@ -22,7 +22,7 @@ export interface ToolClassification {
   toolName: string;
   operation: CRUDOperation;
   entityHint: string | null;       // e.g., "Records", "Tags", "Territories"
-  prefixGroup: string | null;      // e.g., "ZohoCRM" — shared prefix
+  prefixGroup: string | null;      // e.g., "AcmeCRM" — shared prefix
   producesId: boolean;             // tool creates entities (returns IDs)
   consumesId: boolean;             // tool requires entity IDs as input (required paths only)
   idParamPaths: string[];          // ALL detected ID paths (backward compat)
@@ -44,7 +44,7 @@ export interface DependencyEdge {
 
 export interface EntityGroup {
   entityName: string;              // e.g., "Leads", "Contacts", "Records"
-  prefix: string;                  // e.g., "ZohoCRM"
+  prefix: string;                  // e.g., "AcmeCRM"
   isModuleScoped: boolean;         // true for module-enum groups (Leads, Contacts), false for standalone (Users, Roles)
   create: string[];                // tool names for create ops
   read: string[];                  // tool names for read/get ops

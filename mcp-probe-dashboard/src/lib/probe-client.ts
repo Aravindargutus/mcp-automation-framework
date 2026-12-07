@@ -50,12 +50,8 @@ function buildServerAuthHeaders(server: ServerConfig): Record<string, string> {
     const tokens = getOAuthTokens(server.name);
     if (tokens?.accessToken) {
       const tokenType = tokens.tokenType ?? 'Bearer';
-      // Zoho uses "Zoho-oauthtoken" prefix, standard OAuth uses "Bearer"
-      if (tokenType.toLowerCase().includes('zoho')) {
-        headers['Authorization'] = `Zoho-oauthtoken ${tokens.accessToken}`;
-      } else {
-        headers['Authorization'] = `${tokenType} ${tokens.accessToken}`;
-      }
+      // Use the token_type returned by the provider (defaults to "Bearer")
+      headers['Authorization'] = `${tokenType} ${tokens.accessToken}`;
     }
   }
   return headers;
