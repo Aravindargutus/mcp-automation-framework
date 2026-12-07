@@ -88,6 +88,10 @@ export class IdRegistry {
       return this.store.get(key);
     }
 
+    // createdRecordId is only ever this run's own record: never substitute a
+    // same-family ID (e.g. a fetched, pre-existing record) for it.
+    if (key === 'createdRecordId') return undefined;
+
     // Fuzzy family lookup: "fetched_portal_id" → family "portal"
     const family = this.extractFamilyFromKey(key);
     if (family) {
@@ -99,10 +103,18 @@ export class IdRegistry {
   }
 
   /**
+   * Check if a key exists under exactly this name (no family fallback).
+   */
+  hasExact(key: string): boolean {
+    return this.store.has(key);
+  }
+
+  /**
    * Check if a key exists (exact or family-based).
    */
   has(key: string): boolean {
     if (this.store.has(key)) return true;
+    if (key === 'createdRecordId') return false;  // exact only, see get()
 
     // Family-based check
     const family = this.extractFamilyFromKey(key);
@@ -290,4 +302,21 @@ export function createRegistryFromMap(map: Map<string, unknown>): IdRegistry {
     registry.set(key, value);
   }
   return registry;
+}
+
+/**
+ * True if this run's own create step recorded a 'createdRecordId'.
+ * IdRegistry.has() also matches same-family keys (e.g. an ID fetched from a
+ * list call), so registries are checked by exact key.
+ */
+export function hasCreatedRecordId(store: Map<string, unknown> | IdRegistry): boolean {
+  return store instanceof IdRegistry ? store.hasExact('createdRecordId') : store.has('createdRecordId');
+}
+
+/**
+ * Steps that delete data. They may only run against the record this run
+ * created; without it their ID inputs could fall back to real, fetched records.
+ */
+export function isDestructiveOperation(operation: string): boolean {
+  return operation === 'delete' || operation === 'remove';
 }

@@ -3,7 +3,7 @@ import { startAgenticRun } from '@/lib/agentic-client';
 import { listAgenticRuns } from '@/lib/agentic-store';
 import { getServer } from '@/lib/server-store';
 import { getLLMConfig } from '@/lib/llm-store';
-import { mutationLimiter, RateLimitError } from '@/lib/security';
+import { validateServerConfig, mutationLimiter, RateLimitError, ValidationError } from '@/lib/security';
 
 export async function GET() {
   const runs = listAgenticRuns().map((r) => ({
@@ -49,8 +49,19 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: `Server "${body.serverName}" not found` }, { status: 404 });
   }
 
-  // Load LLM config from server-side store (or use frontend override if provided)
-  const llmConfig = body.llm ?? getLLMConfig();
+  // Validate the stored config: it may predate the current validation rules.
+  try {
+    validateServerConfig(serverConfig);
+  } catch (err) {
+    if (err instanceof ValidationError) {
+      return NextResponse.json({ error: err.message }, { status: 400 });
+    }
+    return NextResponse.json({ error: 'Invalid server configuration' }, { status: 400 });
+  }
+
+  // Always use the saved LLM config. A per-request override would let a
+  // caller point the server at any URL, bypassing the checks on saved config.
+  const llmConfig = getLLMConfig();
 
   const runId = await startAgenticRun({
     serverConfig,

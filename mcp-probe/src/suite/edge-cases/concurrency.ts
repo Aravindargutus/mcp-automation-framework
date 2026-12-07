@@ -40,16 +40,20 @@ export function generateConcurrencyTests(discovered: DiscoveredServer, _serverCo
 
   // Test 1: Parallel tool calls (need 3+ tools)
   if (allTools.length >= 3) {
-    const toolsToTest = allTools.slice(0, 3);
     tests.push({
       id: 'edge-cases.concurrency.parallel-tool-calls',
       name: 'Server handles parallel tool calls',
-      description: `Calling 3 tools concurrently: ${toolsToTest.map((t) => t.name).join(', ')}`,
+      description: 'Calling 3 tools concurrently',
       tags: ['edge-cases', 'concurrency'],
       requiredCapability: 'tools',
       async run(ctx: TestRunContext): Promise<TestCaseResult> {
         const assert = new AssertHelper();
-        const toolsToCall = allTools.slice(0, 3);
+        // Use only tools that are safe to call; repeat them if there are fewer
+        // than 3. With none callable, the safety gate skips the test.
+        const callable = allTools.filter((t) => ctx.isToolCallable(t.name));
+        const toolsToCall = callable.length === 0
+          ? allTools.slice(0, 3)
+          : [0, 1, 2].map((i) => callable[i % callable.length]);
         const argsPerTool = toolsToCall.map((t) => buildValidArgs(t));
         let metadata: Record<string, unknown> = {};
 

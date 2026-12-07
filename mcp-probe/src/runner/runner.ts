@@ -32,6 +32,7 @@ import { AssertHelper, type TestCase, type TestRunContext } from '../suite/types
 import type { TestResult, SuiteResult } from '../plugin/types.js';
 import type { MCPProbeReport, ServerReport } from '../reporter/schema.js';
 import { runWithConcurrency } from './concurrency.js';
+import { buildToolCallPolicy } from '../suite/schema/tool-safety.js';
 
 export interface RunnerOptions {
   config: MCPProbeConfig;
@@ -50,7 +51,7 @@ export interface RunnerOptions {
 function createDefaultRegistry(config?: MCPProbeConfig): TestSuiteRegistry {
   const registry = new TestSuiteRegistry();
   registry.register(new ProtocolSuite());
-  registry.register(new SchemaSuite());
+  registry.register(new SchemaSuite(config?.defaults?.allowWriteFuzzing ?? false));
   registry.register(new ExecutionSuite());
   registry.register(new ErrorHandlingSuite());
   registry.register(new EdgeCasesSuite());
@@ -61,7 +62,7 @@ function createDefaultRegistry(config?: MCPProbeConfig): TestSuiteRegistry {
   // Workflow suite — opt-in via config.workflow.enabled
   registry.register(new WorkflowSuite(config?.workflow));
   // LLM-powered suite — only active when llmJudge.enabled=true in config
-  registry.register(new AIEvaluationSuite(config?.llmJudge));
+  registry.register(new AIEvaluationSuite(config?.llmJudge, config?.defaults?.allowWriteFuzzing ?? false));
   return registry;
 }
 
@@ -142,13 +143,41 @@ async function runTestCase(
     }
   }
 
+  const blockedBefore = context.rawClient.blockedToolCalls.length;
+  const blockedDuringTest = (): TestResult | null => {
+    const blocked = [...new Set(context.rawClient.blockedToolCalls.slice(blockedBefore))];
+    if (blocked.length === 0) return null;
+    return {
+      testId: test.id,
+      testName: test.name,
+      suiteName: '',
+      status: 'skipped',
+      durationMs: Date.now() - startTime,
+      assertions: [{
+        passed: true,
+        name: 'skip-reason',
+        message:
+          `Skipped: would call tool(s) that may modify data: ${blocked.join(', ')}. ` +
+          'Set defaults.allowWriteFuzzing: true or list them in toolSafety.readOnly to allow.',
+        severity: 'info',
+      }],
+    };
+  };
+
+  let timedOut = false;
   try {
     const result = await Promise.race([
       test.run(context),
       new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(`Test timed out after ${testTimeoutMs}ms`)), testTimeoutMs),
+        setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`Test timed out after ${testTimeoutMs}ms`));
+        }, testTimeoutMs),
       ),
     ]);
+
+    const skipped = blockedDuringTest();
+    if (skipped) return skipped;
 
     const hasFailed = result.assertions.some((a) => !a.passed && a.severity === 'error');
 
@@ -162,6 +191,9 @@ async function runTestCase(
       metadata: result.metadata,
     };
   } catch (err) {
+    // A timeout is reported as such, even if the test also hit the gate.
+    const skipped = timedOut ? null : blockedDuringTest();
+    if (skipped) return skipped;
     return {
       testId: test.id,
       testName: test.name,
@@ -209,11 +241,26 @@ async function runServer(
     };
   }
 
+  // --- Tool-call safety ---
+  // Tests only call tools classified as read-only unless the user opts in.
+  // Safe tools are listed first so tests that pick "the first tool" pick a safe one.
+  const allowWrite = config.defaults?.allowWriteFuzzing ?? false;
+  const toolCallPolicy = buildToolCallPolicy(discovered.tools, serverConfig.toolSafety, allowWrite);
+  discovered = {
+    ...discovered,
+    tools: [
+      ...discovered.tools.filter((t) => toolCallPolicy(t.name)),
+      ...discovered.tools.filter((t) => !toolCallPolicy(t.name)),
+    ],
+  };
+
   // --- Build test context ---
   const rawClient = client.getRawClient();
   const requestTimeoutMs = serverConfig.timeout?.request ?? config.defaults?.timeout?.request ?? 120_000;
   const testTimeoutMs = serverConfig.timeout?.test ?? config.defaults?.timeout?.test ?? 300_000;
 
+  // The policy in force for the suite currently running (undefined = no limit).
+  let activePolicy: ((toolName: string) => boolean) | undefined;
   const baseContext: TestRunContext = {
     client,
     rawClient,
@@ -223,6 +270,7 @@ async function runServer(
     runId,
     requestTimeoutMs,
     assert: new AssertHelper(),
+    isToolCallable: (toolName) => activePolicy?.(toolName) ?? true,
   };
 
   // --- Run suites ---
@@ -236,6 +284,11 @@ async function runServer(
 
   for (const suite of suites) {
     if (!suite.isApplicable(discovered)) continue;
+
+    // The workflow suite is an explicit opt-in to create/update/delete runs,
+    // so it is the only suite that may call write tools.
+    activePolicy = suite.name === 'workflow' ? undefined : toolCallPolicy;
+    rawClient.setToolCallPolicy(activePolicy);
 
     const suiteStartTime = Date.now();
     const tests = suite.generateTests(discovered, serverConfig);

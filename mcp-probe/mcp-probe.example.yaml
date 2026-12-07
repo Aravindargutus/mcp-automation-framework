@@ -40,6 +40,7 @@ defaults:
     request: 30000
     test: 300000
   maxConcurrent: 5
+  # Tests only call read-only tools. true = allow calling ANY tool (disposable servers only).
   allowWriteFuzzing: false
 
 output:

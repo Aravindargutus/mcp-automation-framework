@@ -25,6 +25,7 @@
 import type { DiscoveredServer } from '../../client/mcp-client.js';
 import type { LLMJudgeConfig, ServerConfig } from '../../config/schema.js';
 import { LLMClient } from '../../llm/client.js';
+import { isSafeToFuzz } from '../schema/tool-safety.js';
 import type { TestCase, TestRunContext, TestSuite } from '../types.js';
 import { generateArgGenerationTests } from './arg-generation.js';
 import { generateDescriptionQualityTests } from './description-quality.js';
@@ -44,7 +45,7 @@ export class AIEvaluationSuite implements TestSuite {
   private llmConfig: LLMJudgeConfig | undefined;
   private llmClient: LLMClient | null = null;
 
-  constructor(llmConfig?: LLMJudgeConfig) {
+  constructor(llmConfig?: LLMJudgeConfig, private readonly allowWriteFuzzing = false) {
     this.llmConfig = llmConfig;
   }
 
@@ -52,8 +53,17 @@ export class AIEvaluationSuite implements TestSuite {
     return !!this.llmConfig?.enabled && discovered.tools.length > 0;
   }
 
-  generateTests(discovered: DiscoveredServer, _serverConfig: ServerConfig): TestCase[] {
+  generateTests(discovered: DiscoveredServer, serverConfig: ServerConfig): TestCase[] {
     if (!this.llmConfig) return [];
+
+    // Tests that execute tools (directly or by letting the LLM pick one) only
+    // see tools that are safe to call. Rating-only tests see every tool.
+    const callable: DiscoveredServer = {
+      ...discovered,
+      tools: discovered.tools.filter((t) =>
+        isSafeToFuzz(t, serverConfig.toolSafety, this.allowWriteFuzzing),
+      ),
+    };
 
     // Create client eagerly so test closures can capture it
     this.llmClient = new LLMClient(this.llmConfig);
@@ -61,15 +71,15 @@ export class AIEvaluationSuite implements TestSuite {
     const client = this.llmClient;
     return [
       // Per-tool isolation tests
-      ...generateArgGenerationTests(discovered, client),
-      ...generateResponseValidationTests(discovered, client),
+      ...generateArgGenerationTests(callable, client),
+      ...generateResponseValidationTests(callable, client),
       ...generateDescriptionQualityTests(discovered, client),
       ...generateDiscoverabilityTests(discovered, client),
       // Agentic tests (tool composition)
       ...generateToolSelectionTests(discovered, client),
-      ...generateWorkflowChainingTests(discovered, client),
-      ...generateScenarioExecutionTests(discovered, client),
-      ...generateAgenticLoopTests(discovered, client),
+      ...generateWorkflowChainingTests(callable, client),
+      ...generateScenarioExecutionTests(callable, client),
+      ...generateAgenticLoopTests(callable, client),
     ];
   }
 

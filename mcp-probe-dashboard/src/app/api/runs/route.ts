@@ -39,13 +39,20 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'servers array is required' }, { status: 400 });
   }
 
-  // Resolve server configs from the store using server names.
-  // The frontend sends masked configs (secrets redacted for display),
-  // so we look up the real (unmasked) config by name from the server store.
-  const resolvedServers = body.servers.map((s: { name: string }) => {
-    const stored = getServer(s.name);
-    return stored ?? s;
-  });
+  // Only run servers that were saved through the dashboard. Configs from the
+  // request body are never executed directly: the frontend sends masked
+  // copies, and running arbitrary configs would let a request start any command.
+  const resolvedServers = [];
+  for (const s of body.servers as Array<{ name?: unknown }>) {
+    const stored = typeof s?.name === 'string' ? getServer(s.name) : undefined;
+    if (!stored) {
+      return NextResponse.json(
+        { error: `Server "${String(s?.name)}" is not saved. Save it on the Servers page first.` },
+        { status: 404 },
+      );
+    }
+    resolvedServers.push(stored);
+  }
 
   // Validate each server config
   try {

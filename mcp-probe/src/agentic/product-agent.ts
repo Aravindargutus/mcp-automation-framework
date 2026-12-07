@@ -21,7 +21,7 @@ import { createTransport } from './transport-factory.js';
 import { executeStepWithPIV } from './piv-loop.js';
 import type { LLMIntentAnalyzer } from './piv-loop.js';
 import { LLMIntentAnalyzerImpl } from '../llm/intent-analyzer.js';
-import { IdRegistry } from '../suite/workflow/id-registry.js';
+import { IdRegistry, hasCreatedRecordId, isDestructiveOperation } from '../suite/workflow/id-registry.js';
 import type { ToolDependencyProfile } from '../suite/workflow/schema-dependency-analyzer.js';
 import type {
   AgenticRunCallbacks,
@@ -338,6 +338,21 @@ async function executeStepWithCallbacks(
 ): Promise<StepSummary> {
   callbacks.onStepStart?.(productName, entityName, step.operation, step.toolName);
 
+  // Deletes only target the record this run created. Without it, their ID
+  // inputs could resolve to a fetched (real, pre-existing) record.
+  if (isDestructiveOperation(step.operation) && !hasCreatedRecordId(outputStore)) {
+    const skipped: StepSummary = {
+      operation: step.operation,
+      toolName: step.toolName,
+      status: 'skipped',
+      durationMs: 0,
+      isError: false,
+      errorMessage: 'Skipped: this run did not create a record to delete',
+    };
+    callbacks.onStepEnd?.(productName, entityName, skipped);
+    return skipped;
+  }
+
   const tool = toolMap?.get(step.toolName);
   const pivResult = await executeStepWithPIV(step, client, outputStore, tool, {
     maxRetries: 1,
@@ -365,6 +380,11 @@ async function executeCleanupStep(
   client: MCPProbeClient,
   outputStore: Map<string, unknown>,
 ): Promise<void> {
+  // Only clean up a record this run created. IdRegistry.has() also matches
+  // same-family keys (e.g. fetched_record_id from a list call), so check the
+  // exact key: otherwise cleanup could delete a pre-existing, real record.
+  if (!hasCreatedRecordId(outputStore)) return;
+
   const { resolved, unresolved } = resolveStepArgs(
     step.argsTemplate,
     step.inputMappings,

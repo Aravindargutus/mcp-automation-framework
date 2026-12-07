@@ -157,8 +157,49 @@ export function validateServerConfig(body: Record<string, any>): void {
     validateUrl(body.transport.url, 'transport.url');
   }
 
+  if (body.transport.env !== undefined) {
+    validateEnv(body.transport.env);
+  }
+  if (body.transport.cwd !== undefined && typeof body.transport.cwd !== 'string') {
+    throw new ValidationError('transport.cwd must be a string');
+  }
+
   if (body.auth && typeof body.auth === 'object') {
     validateAuthType(body.auth.type);
+    // Secrets must be literal strings. mcp-probe also accepts {"env": "NAME"}
+    // references, which would let a request send this machine's environment
+    // variables (API keys) to the server URL as credentials.
+    for (const field of ['token', 'key', 'clientId', 'clientSecret'] as const) {
+      if (body.auth[field] !== undefined && typeof body.auth[field] !== 'string') {
+        throw new ValidationError(`auth.${field} must be a string`);
+      }
+    }
+  }
+}
+
+// Environment variables that change how a program loads code. Allowing them
+// would turn any permitted command into arbitrary code execution.
+const BLOCKED_ENV_KEYS = new Set([
+  'NODE_OPTIONS', 'NODE_PATH', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_AUDIT',
+  'PYTHONPATH', 'PYTHONSTARTUP', 'PYTHONHOME', 'PERL5OPT', 'PERL5LIB',
+  'RUBYOPT', 'RUBYLIB', 'BASH_ENV', 'ENV', 'PROMPT_COMMAND', 'SHELLOPTS',
+  'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'GIT_SSH_COMMAND',
+  'PATH', 'IFS', 'ZDOTDIR', 'PYTHONUSERBASE', 'ELECTRON_RUN_AS_NODE',
+  'NODE_EXTRA_CA_CERTS', 'NPM_CONFIG_SCRIPT_SHELL',
+]);
+
+export function validateEnv(env: unknown): void {
+  if (env === null || typeof env !== 'object' || Array.isArray(env)) {
+    throw new ValidationError('transport.env must be an object of strings');
+  }
+  for (const [key, value] of Object.entries(env as Record<string, unknown>)) {
+    if (typeof value !== 'string') {
+      throw new ValidationError(`transport.env.${key} must be a string`);
+    }
+    const upper = key.toUpperCase();
+    if (BLOCKED_ENV_KEYS.has(upper) || upper.startsWith('DYLD_') || upper.startsWith('LD_')) {
+      throw new ValidationError(`transport.env.${key} is not allowed`);
+    }
   }
 }
 

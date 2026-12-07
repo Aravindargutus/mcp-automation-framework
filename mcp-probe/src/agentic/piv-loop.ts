@@ -447,14 +447,20 @@ function validateStep(
 ): ValidationResult {
   const unwrapped = unwrapMCPResponse(trace.response);
 
-  // Extract outputs
+  // Extract outputs — only from successful calls. An error body can contain
+  // the ID of some other, pre-existing record (e.g. a duplicate conflict).
   const extractedOutputs: Record<string, unknown> = {};
-  for (const mapping of step.outputMappings) {
-    if (outputStore.has(mapping.name)) continue;
-    const value = getNestedField(unwrapped, mapping.path);
-    if (value !== undefined && value !== null) {
-      outputStore.set(mapping.name, value);
-      extractedOutputs[mapping.name] = value;
+  if (!trace.isError) {
+    for (const mapping of step.outputMappings) {
+      // A successful create always records its own ID, even if an earlier
+      // attempt or a same-family key already filled this slot. Within this
+      // step, the first matching path wins (paths are in priority order).
+      if (mapping.name in extractedOutputs || (step.operation !== 'create' && outputStore.has(mapping.name))) continue;
+      const value = getNestedField(unwrapped, mapping.path);
+      if (value !== undefined && value !== null) {
+        outputStore.set(mapping.name, value);
+        extractedOutputs[mapping.name] = value;
+      }
     }
   }
 
@@ -475,7 +481,7 @@ function validateStep(
 
   // For create steps, validate that we extracted a record ID
   if (step.operation === 'create' && step.outputMappings.length > 0) {
-    const hasId = step.outputMappings.some((m) => outputStore.has(m.name));
+    const hasId = step.outputMappings.some((m) => m.name in extractedOutputs);
     if (!hasId) {
       // Dynamic scan: try any top-level array `[0].details.id` or `[0].id`
       const dynamicId = scanResponseForId(unwrapped);

@@ -23,6 +23,7 @@ import {
   resolveStepArgs,
   deepClone,
 } from './output-resolver.js';
+import { hasCreatedRecordId, isDestructiveOperation } from './id-registry.js';
 
 /** Delay between steps to avoid rate limiting (ms) */
 const STEP_DELAY_MS = 500;
@@ -97,6 +98,13 @@ async function executeStep(
 ): Promise<WorkflowStepTrace> {
   const stepLabel = `Step ${displayIndex + 1}/${step.operation}: ${step.toolName}`;
 
+  // Deletes only target the record this run created (never a fetched, real one).
+  if (isDestructiveOperation(step.operation) && !hasCreatedRecordId(outputStore)) {
+    const reason = 'Skipped: this run did not create a record to delete';
+    assert.warn(false, `${stepLabel} — skipped`, reason);
+    return buildSkippedTrace(step, reason);
+  }
+
   // Resolve args from output store
   const { resolved, unresolved } = resolveStepArgs(
     step.argsTemplate,
@@ -133,16 +141,21 @@ async function executeStep(
   // Unwrap MCP response
   const unwrapped = unwrapMCPResponse(trace.response);
 
-  // Extract outputs
+  // Extract outputs — only from successful calls. An error body can contain
+  // the ID of some other, pre-existing record (e.g. a duplicate conflict).
   const extractedOutputs: Record<string, unknown> = {};
-  for (const mapping of step.outputMappings) {
-    // Skip if we already have this output (from a previous path that worked)
-    if (outputStore.has(mapping.name)) continue;
+  if (!trace.isError) {
+    for (const mapping of step.outputMappings) {
+      // Skip if we already have this output — except for creates, which
+      // always record the ID of the record they just made (first matching
+      // path wins, as the paths are in priority order).
+      if (mapping.name in extractedOutputs || (step.operation !== 'create' && outputStore.has(mapping.name))) continue;
 
-    const value = getNestedField(unwrapped, mapping.path);
-    if (value !== undefined && value !== null) {
-      outputStore.set(mapping.name, value);
-      extractedOutputs[mapping.name] = value;
+      const value = getNestedField(unwrapped, mapping.path);
+      if (value !== undefined && value !== null) {
+        outputStore.set(mapping.name, value);
+        extractedOutputs[mapping.name] = value;
+      }
     }
   }
 
@@ -187,6 +200,12 @@ async function executeCleanupStep(
   ctx: TestRunContext,
   outputStore: Map<string, unknown>,
 ): Promise<WorkflowStepTrace> {
+  // Only clean up a record this run created. Without a created ID the
+  // mappings would fall back to IDs fetched from existing (real) records.
+  if (!outputStore.has('createdRecordId')) {
+    return buildSkippedTrace(step, 'Cleanup skipped: this run did not create a record');
+  }
+
   // Resolve args from output store
   const { resolved, unresolved } = resolveStepArgs(
     step.argsTemplate,

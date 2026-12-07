@@ -41,6 +41,11 @@ export interface TestRunContext {
   runId: string;
   /** Request timeout from config */
   requestTimeoutMs: number;
+  /**
+   * Whether the current suite may call this tool (tool-call safety policy).
+   * Tests that pick several tools should pick only callable ones.
+   */
+  isToolCallable: (toolName: string) => boolean;
   /** Assert helper */
   assert: AssertHelper;
 }
