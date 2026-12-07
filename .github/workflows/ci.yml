@@ -1,0 +1,102 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  mcp-probe:
+    name: mcp-probe (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    defaults:
+      run:
+        working-directory: mcp-probe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: mcp-probe/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npx vitest run --passWithNoTests
+
+  dashboard:
+    name: mcp-probe-dashboard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            mcp-probe/package-lock.json
+            mcp-probe-dashboard/package-lock.json
+      # The dashboard depends on ../mcp-probe (file: link), so build it first.
+      - name: Build mcp-probe
+        working-directory: mcp-probe
+        run: |
+          npm ci
+          npm run build
+      - name: Install dashboard dependencies
+        working-directory: mcp-probe-dashboard
+        run: npm ci
+      - name: Typecheck dashboard
+        working-directory: mcp-probe-dashboard
+        run: npx tsc --noEmit
+      - name: Build dashboard
+        working-directory: mcp-probe-dashboard
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+
+  release:
+    name: GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [mcp-probe, dashboard]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: mcp-probe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcp-probe/package-lock.json
+      - run: npm ci
+      - name: Build mcp-probe
+        run: npm run build
+      - name: Check tag matches package version
+        run: |
+          PKG_VERSION="v$(node -p "require('./package.json').version")"
+          if [ "$PKG_VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $PKG_VERSION"
+            exit 1
+          fi
+      - name: Pack mcp-probe
+        run: npm pack
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" mcp-probe-*.tgz --title "$GITHUB_REF_NAME" --generate-notes

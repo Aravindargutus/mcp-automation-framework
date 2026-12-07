@@ -67,7 +67,7 @@ export class HttpTransport implements MCPTransport {
 
     // Per MCP spec, `initialize` must be the first request.
     // Don't send a pre-flight ping — it wastes a round-trip and can break
-    // servers that use cookies/sessions (e.g. Zoho) since Node fetch
+    // servers that use cookies/sessions since Node fetch
     // doesn't persist cookies between requests.
     // Connectivity is verified when the client sends `initialize`.
     this._isConnected = true;
@@ -119,7 +119,7 @@ export class HttpTransport implements MCPTransport {
     }
 
     // 202 Accepted = server acknowledged a notification (no body expected).
-    // Check before content-type: some servers (e.g. Zoho) return
+    // Check before content-type: some servers return
     // Content-Type: application/json on 202 with an empty body.
     if (resp.status === 202) {
       return;

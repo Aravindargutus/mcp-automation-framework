@@ -498,7 +498,7 @@ function validateStep(
     const dynamicId = scanResponseForId(unwrapped);
     if (dynamicId !== undefined && dynamicId !== null) {
       // Extract entity family from entityHint (preferred) or tool name (fallback)
-      const hint = step.entityHint ?? step.toolName.replace(/^[A-Za-z]+_/, ''); // strip prefix like "ZohoCRM_"
+      const hint = step.entityHint ?? step.toolName.replace(/^[A-Za-z]+_/, ''); // strip prefix like "AcmeCRM_"
       const family = extractResourceFamily(hint);
       if (family) {
         const idKey = `fetched_${family}_id`;
@@ -542,7 +542,7 @@ function scanResponseForId(response: unknown, depth = 0): unknown {
       if (!first || typeof first !== 'object') continue;
       const item = first as Record<string, unknown>;
 
-      // Try details.id first (Zoho CRM pattern), then direct id
+      // Try details.id first (CRM-style pattern), then direct id
       if (item.details && typeof item.details === 'object') {
         const detailsId = (item.details as Record<string, unknown>).id;
         if (detailsId !== undefined && detailsId !== null) return detailsId;

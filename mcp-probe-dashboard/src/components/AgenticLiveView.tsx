@@ -465,7 +465,7 @@ function CurrentEntityPanel({ entityName, entity }: { entityName: string; entity
             step.status === 'skipped' ? '-' :
             '\u00B7';
 
-          // Show short tool name: strip common prefix (e.g. "ZohoCRM_")
+          // Show short tool name: strip common prefix (e.g. "AcmeCRM_")
           const shortName = step.toolName.replace(/^[A-Za-z]+_/, '').substring(0, 10);
 
           return (

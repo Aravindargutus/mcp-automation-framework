@@ -65,7 +65,7 @@ export const MODULE_FIELD_PATTERNS: RegExp[] = [
 // === Response ID Paths (tried in order for extracting created record IDs) ===
 
 export const RESPONSE_ID_PATHS: string[] = [
-  // Zoho CRM patterns
+  // CRM-style patterns
   'data[0].details.id',
   'data[0].id',
   // Generic patterns
@@ -77,7 +77,7 @@ export const RESPONSE_ID_PATHS: string[] = [
   'result[0].id',
   'record.id',
   'results[0].id',
-  // Zoho Projects patterns (id_string is the string variant of numeric id)
+  // Project-management API patterns (id_string is the string variant of numeric id)
   'data[0].id_string',
   '[0].id_string',
 ];
@@ -241,10 +241,10 @@ export function getUpdateTestData(
 /**
  * Detect the dominant prefix shared across tool names.
  *
- * Handles mixed-prefix tool sets (e.g., ZohoCRM_* + ZohoWorkdrive_*) by
+ * Handles mixed-prefix tool sets (e.g., AcmeCRM_* + AcmeDrive_*) by
  * finding the most common first segment rather than requiring universal agreement.
  *
- * e.g., 150× "ZohoCRM_*" + 40× "ZohoWorkdrive_*" → "ZohoCRM"
+ * e.g., 150× "AcmeCRM_*" + 40× "AcmeDrive_*" → "AcmeCRM"
  */
 export function detectCommonPrefix(toolNames: string[]): string | null {
   if (toolNames.length === 0) return null;
@@ -300,8 +300,8 @@ export function detectCommonPrefix(toolNames: string[]): string | null {
  * Normalize a tool name for pattern matching.
  *
  * Handles both snake_case and camelCase/PascalCase:
- *   "ZohoCRM_Create_Records"          → "ZohoCRM Create Records"
- *   "ZohoWorkdrive_createTeamFolder"  → "Zoho Workdrive create Team Folder"
+ *   "AcmeCRM_Create_Records"          → "AcmeCRM Create Records"
+ *   "AcmeDrive_createTeamFolder"  → "Acme Drive create Team Folder"
  *   "github_create_issue"             → "github create issue"
  *   "listRepositories"                → "list Repositories"
  */
@@ -320,7 +320,7 @@ function normalizeName(name: string): string {
  * Returns the first match, or 'other' if none found.
  *
  * Normalizes both snake_case and camelCase names so \b word boundaries work.
- * e.g., "ZohoCRM_Create_Records" → "ZohoCRM Create Records" → matches \bcreate\b
+ * e.g., "AcmeCRM_Create_Records" → "AcmeCRM Create Records" → matches \bcreate\b
  *       "createTeamFolder"        → "create Team Folder"     → matches \bcreate\b
  */
 export function matchOperation(toolName: string): { operation: CRUDOperation; producesId: boolean } {
@@ -338,8 +338,8 @@ export function matchOperation(toolName: string): { operation: CRUDOperation; pr
  * Extract entity hint from a tool name by removing the prefix and operation verb.
  *
  * Handles both snake_case and camelCase names:
- *   "ZohoCRM_Create_Records" with prefix "ZohoCRM" → "Records"
- *   "ZohoWorkdrive_createTeamFolder" with prefix "ZohoWorkdrive" → "Team_Folder"
+ *   "AcmeCRM_Create_Records" with prefix "AcmeCRM" → "Records"
+ *   "AcmeDrive_createTeamFolder" with prefix "AcmeDrive" → "Team_Folder"
  *   "github_list_issues" with prefix "github" → "issues"
  */
 export function extractEntityHint(toolName: string, prefix: string | null): string | null {
@@ -385,8 +385,8 @@ export function extractEntityHint(toolName: string, prefix: string | null): stri
 
 /**
  * Extract the product prefix from a tool name.
- * e.g., "ZohoCRM_Create_Records" → "ZohoCRM"
- *       "ZohoWorkdrive_Get_Files" → "ZohoWorkdrive"
+ * e.g., "AcmeCRM_Create_Records" → "AcmeCRM"
+ *       "AcmeDrive_Get_Files" → "AcmeDrive"
  */
 export function extractToolPrefix(toolName: string): string | null {
   const parts = toolName.split('_');
