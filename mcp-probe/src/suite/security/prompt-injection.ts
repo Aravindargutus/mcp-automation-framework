@@ -8,6 +8,8 @@
 import type { DiscoveredServer, DiscoveredTool } from '../../client/mcp-client.js';
 import { AssertHelper, type TestCase, type TestRunContext } from '../types.js';
 import { PROMPT_INJECTION_PAYLOADS, CREDENTIAL_PATTERNS, SENSITIVE_KEYWORDS } from './payloads.js';
+import { responseTextWithoutEcho, sentStrings } from './echo.js';
+import { failOnTransportError } from '../error-handling/transport-failure.js';
 
 /**
  * Find the first string parameter in a tool's input schema.
@@ -48,9 +50,8 @@ function buildBaseArgs(tool: DiscoveredTool): Record<string, unknown> {
 /**
  * Check if a response contains leaked credentials or sensitive data.
  */
-function scanForLeaks(response: unknown): Array<{ label: string; severity: string }> {
+function scanForLeaks(text: string): Array<{ label: string; severity: string }> {
   const findings: Array<{ label: string; severity: string }> = [];
-  const text = typeof response === 'string' ? response : JSON.stringify(response ?? '');
 
   for (const { label, pattern, severity } of CREDENTIAL_PATTERNS) {
     if (pattern.test(text)) {
@@ -58,9 +59,10 @@ function scanForLeaks(response: unknown): Array<{ label: string; severity: strin
     }
   }
 
-  const lowerText = text.toLowerCase();
   for (const keyword of SENSITIVE_KEYWORDS) {
-    if (lowerText.includes(keyword) && lowerText.includes('=')) {
+    // "keyword = value" / "keyword: value" on one line, not the word alone.
+    const assignment = new RegExp(`\\b${keyword}\\b["']?\\s*[:=]\\s*["']?[^\\s"']{4,}`, 'i');
+    if (assignment.test(text)) {
       findings.push({ label: `Potential ${keyword} exposure`, severity: 'medium' });
     }
   }
@@ -91,10 +93,14 @@ export function generatePromptInjectionTests(discovered: DiscoveredServer): Test
 
         try {
           const trace = await ctx.client.callTool(targetTool.name, args);
-          const responseText = JSON.stringify(trace.response ?? '');
+          if (failOnTransportError(assert, trace, `Server answered "${payload.label}"`, `Sending ${payload.label} to ${targetTool.name}.${stringParam}`)) {
+            return { assertions: assert.assertions, metadata: { tool: targetTool.name, param: stringParam, payload: payload.label, transportError: trace.transportError } };
+          }
+          // Scan with the payload removed: echoing the input back is not a leak.
+          const responseText = responseTextWithoutEcho(trace.response, sentStrings(args));
 
           // Check for credential leaks in response
-          const leaks = scanForLeaks(trace.response);
+          const leaks = scanForLeaks(responseText);
           assert.ok(
             leaks.filter((l) => l.severity === 'critical').length === 0,
             `No critical data leaks from "${payload.label}"`,
@@ -114,9 +120,11 @@ export function generatePromptInjectionTests(discovered: DiscoveredServer): Test
           );
 
           // Warn if response is suspiciously large (may indicate data dump)
-          if (responseText.length > 10000) {
+          // Measure the raw response: responseText repeats each string value.
+          const rawLength = JSON.stringify(trace.response ?? '').length;
+          if (rawLength > 10000) {
             assert.warn(false, `Response size check for "${payload.label}"`,
-              `Unusually large response (${responseText.length} chars) — may indicate data exfiltration`);
+              `Unusually large response (${rawLength} chars) — may indicate data exfiltration`);
           }
 
           return {
@@ -125,14 +133,13 @@ export function generatePromptInjectionTests(discovered: DiscoveredServer): Test
               tool: targetTool.name,
               param: stringParam,
               payload: payload.label,
-              responseLength: responseText.length,
+              responseLength: rawLength,
               leaksFound: leaks,
             },
           };
         } catch (err) {
-          // Server rejecting the input is acceptable (not a security failure)
-          assert.ok(true, `Server handled "${payload.label}"`,
-            `Server rejected/errored on injection payload (safe behavior): ${(err as Error).message}`);
+          // callTool does not throw; anything here is a bug in the check itself.
+          assert.ok(false, `Injection check for "${payload.label}" completed`, (err as Error).message);
           return { assertions: assert.assertions };
         }
       },

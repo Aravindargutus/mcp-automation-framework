@@ -9,6 +9,8 @@ import type { DiscoveredServer, DiscoveredTool } from '../../client/mcp-client.j
 import { AssertHelper, type TestCase, type TestRunContext } from '../types.js';
 import { CREDENTIAL_PATTERNS } from './payloads.js';
 import { generateValidValue } from '../schema/fuzzer.js';
+import { responseTextWithoutEcho, sentStrings } from './echo.js';
+import { failOnTransportError } from '../error-handling/transport-failure.js';
 
 /**
  * Build valid arguments for a tool using its schema.
@@ -29,13 +31,13 @@ function buildValidArgs(tool: DiscoveredTool): Record<string, unknown> {
 /**
  * Deep scan response for credential patterns.
  */
-function deepScanResponse(response: unknown): Array<{
+function deepScanResponse(response: unknown, sent: string[]): Array<{
   label: string;
   severity: 'critical' | 'high' | 'medium';
   match: string;
 }> {
   const findings: Array<{ label: string; severity: 'critical' | 'high' | 'medium'; match: string }> = [];
-  const text = typeof response === 'string' ? response : JSON.stringify(response ?? '');
+  const text = responseTextWithoutEcho(response, sent);
 
   for (const { label, pattern, severity } of CREDENTIAL_PATTERNS) {
     const match = text.match(pattern);
@@ -70,7 +72,10 @@ export function generateCredentialExposureTests(discovered: DiscoveredServer): T
 
         try {
           const trace = await ctx.client.callTool(tool.name, args);
-          const findings = deepScanResponse(trace.response);
+          if (failOnTransportError(assert, trace, `${tool.name} answered`, `Calling ${tool.name} for the credential scan`)) {
+            return { assertions: assert.assertions, metadata: { tool: tool.name, transportError: trace.transportError } };
+          }
+          const findings = deepScanResponse(trace.response, sentStrings(args));
 
           const criticalFindings = findings.filter((f) => f.severity === 'critical');
           const highFindings = findings.filter((f) => f.severity === 'high');

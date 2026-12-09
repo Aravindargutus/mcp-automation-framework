@@ -149,11 +149,17 @@ export default function LLMSettings() {
         ...config,
         apiKey: keyDirty ? config.apiKey : '__MASKED__',
       };
-      await fetch('/api/llm-config', {
+      const putRes = await fetch('/api/llm-config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (!putRes.ok) {
+        // Don't test the old saved config when the new one was refused.
+        const err = await putRes.json().catch(() => ({}));
+        setTestResult({ ok: false, message: err.error || 'Failed to save configuration' });
+        return;
+      }
       const res = await fetch('/api/llm-config/test', { method: 'POST' });
       const data = await res.json();
       setTestResult(data.ok ? { ok: true, message: 'Connected successfully!' } : { ok: false, message: data.error });

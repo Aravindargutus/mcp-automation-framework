@@ -28,6 +28,7 @@ import {
   singularize,
 } from './crud-patterns.js';
 import { buildEntityDependencyGraph } from './entity-dependency-graph.js';
+import { isReadOnlyToolName } from './mutation-guard.js';
 import type { ToolDependencyProfile } from './schema-dependency-analyzer.js';
 
 /**
@@ -156,6 +157,11 @@ export function generateWorkflows(
  *   Full:      PreCreateReads → Create → Read[ALL] → Update[ALL] → Other[ALL] → Search[ALL] → Delete
  *   No-delete: PreCreateReads → Create → Read[ALL] → Update[ALL] → Other[ALL] → Search[ALL] (no cleanup)
  *   Read-only: Read[ALL] → Search[ALL] → Other[ALL] (no record creation)
+ *
+ * Mutating steps (update, tag, other, delete, ...) only ever act on the record
+ * this run created — see mutation-guard.ts, enforced by both executors.
+ * Non-CRUD tools that are not read-only by name are emitted pre-skipped unless
+ * config.runNonCrudTools is set.
  *
  * Returns null only if the entity has zero tools.
  */
@@ -334,12 +340,21 @@ function buildWorkflowForEntity(
     }
   }
 
-  // Steps: ALL Other tools
-  // Include all tools regardless of create availability — cross-entity ID sharing
-  // may provide the needed IDs. Steps with unresolvable inputs are naturally skipped.
+  // Steps: Other (non-CRUD) tools.
+  // Names that only read (get/list/search/...) run as reads. Anything else
+  // (send, convert, transfer, ...) can change real data or reach real people,
+  // so it is listed as skipped unless config.runNonCrudTools opts in; even then
+  // the executors only let it target records this run created.
   for (const toolName of entity.other) {
     const classification = classificationMap.get(toolName);
-    steps.push(buildGenericStep(stepIndex++, toolName, entity.entityName, classification?.operation ?? 'other', toolMap.get(toolName), classification, primaryEntityHint, availableSecondaryFamilies, hasCreate));
+    const readOnly = isReadOnlyToolName(toolName, toolMap.get(toolName));
+    const operation: CRUDOperation = readOnly ? 'read' : classification?.operation ?? 'other';
+    const step = buildGenericStep(stepIndex++, toolName, entity.entityName, operation, toolMap.get(toolName), classification, primaryEntityHint, availableSecondaryFamilies, hasCreate);
+    if (!readOnly && !config.runNonCrudTools) {
+      step.skipReason = `Skipped: ${toolName} is a non-CRUD tool that may change real data or trigger side effects `
+        + '(send, convert, transfer, ...); non-CRUD tools run only when runNonCrudTools is enabled';
+    }
+    steps.push(step);
   }
 
   // Steps: ALL Search tools
@@ -479,6 +494,7 @@ function buildCreateStep(
       path,
     })),
     inputMappings,
+    entityHint: classification?.entityHint ?? null,
   };
 }
 
@@ -507,6 +523,7 @@ function buildReadStep(
       { name: 'readData', path: 'data[0]' },
     ],
     inputMappings: buildSchemaAwareInputMappings(classification, defaultMappings),
+    entityHint: classification?.entityHint ?? null,
   };
 }
 
@@ -536,6 +553,7 @@ function buildUpdateStep(
     argsTemplate,
     outputMappings: [],
     inputMappings: buildSchemaAwareInputMappings(classification, defaultMappings),
+    entityHint: classification?.entityHint ?? null,
   };
 }
 
@@ -586,6 +604,7 @@ function buildDeleteStep(
     argsTemplate,
     outputMappings: [],
     inputMappings: buildSchemaAwareInputMappings(classification, defaultMappings),
+    entityHint: classification?.entityHint ?? null,
   };
 }
 
@@ -621,6 +640,7 @@ function buildUpsertStep(
     argsTemplate,
     outputMappings: [],
     inputMappings,
+    entityHint: classification?.entityHint ?? null,
   };
 }
 

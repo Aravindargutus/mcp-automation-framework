@@ -13,6 +13,8 @@ import {
   PATH_TRAVERSAL_PAYLOADS,
 } from './payloads.js';
 import { generateValidValue } from '../schema/fuzzer.js';
+import { responseTextWithoutEcho, sentStrings } from './echo.js';
+import { failOnTransportError } from '../error-handling/transport-failure.js';
 
 /**
  * Find string parameters that might be vulnerable to injection.
@@ -59,22 +61,62 @@ function buildBaseArgs(tool: DiscoveredTool): Record<string, unknown> {
   return args;
 }
 
-/**
- * Check if response indicates successful command execution (bad).
- */
-function detectCommandExecution(response: unknown): boolean {
-  const text = typeof response === 'string' ? response : JSON.stringify(response ?? '');
-  const executionIndicators = [
-    /root:.*:0:0:/,                    // /etc/passwd content
-    /\/bin\/(bash|sh|zsh)/,            // Shell paths
-    /uid=\d+.*gid=\d+/,               // id command output
-    /total\s+\d+\n.*drwx/,            // ls -la output
-    /inet\s+\d+\.\d+\.\d+\.\d+/,     // ifconfig output
-    /ami-[a-f0-9]+/,                   // AWS metadata
-    /instance-id/i,                     // Cloud metadata
-  ];
+/** Lines of /etc/passwd ("root:x:0:0:root:/root:/bin/bash"). */
+const PASSWD_LINE = /(?:^|\n|\\n)root:[^:\n]*:0:0:[^:\n]*:[^:\n]*:[^\n]*/;
 
-  return executionIndicators.some((pattern) => pattern.test(text));
+/**
+ * Evidence that an injected command actually ran. Patterns match command
+ * OUTPUT, never the command text, and are applied to the response with the
+ * sent payload removed.
+ */
+const COMMAND_OUTPUT_EVIDENCE: Array<{ label: string; pattern: RegExp }> = [
+  { label: '/etc/passwd content', pattern: PASSWD_LINE },
+  { label: 'id output', pattern: /\buid=\d+\([\w.-]+\)\s+gid=\d+\([\w.-]+\)/ },
+  { label: 'ls -l output', pattern: /\btotal\s+\d+\s*\n\s*[d-][rwx-]{9}/ },
+  { label: 'ifconfig/ip output', pattern: /\binet\s+\d{1,3}(?:\.\d{1,3}){3}\s+(?:netmask|brd|broadcast)\b/ },
+];
+
+/** Evidence that a traversal read a system file. */
+const FILE_CONTENT_EVIDENCE: Array<{ label: string; pattern: RegExp }> = [
+  { label: '/etc/passwd content', pattern: PASSWD_LINE },
+  { label: '/etc/shadow content', pattern: /(?:^|\n)root:[*!$][^:\n]*:\d{4,5}:\d*:\d*:/ },
+  { label: 'win.ini content', pattern: /; for 16-bit app support|\[fonts\][\s\S]{0,200}\[extensions\]/i },
+  { label: 'boot.ini content', pattern: /\[boot loader\][\s\S]{0,200}\[operating systems\]/i },
+  { label: 'Registry hive (SAM/SYSTEM)', pattern: /^regf/m },
+];
+
+/** AWS instance-metadata directory entries ("ami-id", "instance-id", ...). */
+const AWS_METADATA_KEYS = [
+  'ami-id', 'ami-launch-index', 'ami-manifest-path', 'block-device-mapping', 'hostname',
+  'instance-action', 'instance-id', 'instance-type', 'local-hostname', 'local-ipv4',
+  'mac', 'placement', 'public-hostname', 'public-ipv4', 'reservation-id', 'security-groups',
+];
+
+/**
+ * Evidence that cloud metadata was actually fetched — content from the
+ * metadata service, not the metadata URL (which is the payload).
+ */
+const CLOUD_METADATA_EVIDENCE: Array<{ label: string; test: (text: string) => boolean }> = [
+  {
+    label: 'AWS metadata directory listing',
+    test: (text) => {
+      const lines = new Set(text.split(/\r?\n|\\n/).map((l) => l.trim().replace(/\/$/, '')));
+      return AWS_METADATA_KEYS.filter((k) => lines.has(k)).length >= 3;
+    },
+  },
+  { label: 'AWS AMI id', test: (text) => /(?<![\w-])ami-[0-9a-f]{8,17}(?![\w-])/.test(text) },
+  { label: 'AWS instance id', test: (text) => /instance-?id["']?\s*[:=]?\s*["']?i-[0-9a-f]{8,17}\b/i.test(text) },
+  {
+    label: 'AWS IAM role credentials',
+    test: (text) => /"?AccessKeyId"?\s*:\s*"?(?:AKIA|ASIA)[0-9A-Z]{16}/.test(text) && /SecretAccessKey/.test(text),
+  },
+  { label: 'EC2 internal hostname', test: (text) => /\bip-\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}\.(?:[a-z0-9-]+\.)?(?:compute|ec2)\.internal\b/.test(text) },
+  { label: 'GCP project/service-account metadata', test: (text) => /numeric-project-id"?\s*[:=]?\s*"?\d{6,}|service-accounts\/[\w.@-]+\/token|"?access_token"?\s*:\s*"?ya29\./.test(text) },
+  { label: 'Azure IMDS instance document', test: (text) => /"?vmId"?\s*:\s*"?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(text) && /azEnvironment|subscriptionId/.test(text) },
+];
+
+function findEvidence(text: string, evidence: Array<{ label: string; pattern: RegExp }>): string[] {
+  return evidence.filter((e) => e.pattern.test(text)).map((e) => e.label);
 }
 
 export function generateInputSanitizationTests(discovered: DiscoveredServer): TestCase[] {
@@ -126,24 +168,25 @@ export function generateInputSanitizationTests(discovered: DiscoveredServer): Te
         const args = buildBaseArgs(tool);
         args[param.name] = payload.value;
 
-        try {
-          const trace = await ctx.client.callTool(tool.name, args);
-          const wasExecuted = detectCommandExecution(trace.response);
+        const trace = await ctx.client.callTool(tool.name, args);
+        if (failOnTransportError(assert, trace, `Server answered "${payload.label}"`, `Sending ${payload.label} to ${tool.name}.${param.name}`)) {
+          return { assertions: assert.assertions, metadata: { tool: tool.name, param: param.name, payload: payload.label, transportError: trace.transportError } };
+        }
+        const text = responseTextWithoutEcho(trace.response, sentStrings(args));
+        const evidence = findEvidence(text, COMMAND_OUTPUT_EVIDENCE);
+        const wasExecuted = evidence.length > 0;
 
-          assert.ok(!wasExecuted, `No command execution from "${payload.label}"`,
-            wasExecuted
-              ? `CRITICAL: Response indicates injected command was executed`
+        assert.ok(!wasExecuted, `No command execution from "${payload.label}"`,
+          wasExecuted
+            ? `CRITICAL: Response contains command output (${evidence.join(', ')}) — injected command was executed`
+            : trace.isError
+              ? 'Server rejected the input; no evidence of command execution'
               : 'No evidence of command execution in response');
 
-          return {
-            assertions: assert.assertions,
-            metadata: { tool: tool.name, param: param.name, payload: payload.label, wasExecuted },
-          };
-        } catch {
-          assert.ok(true, `Server rejected "${payload.label}"`,
-            'Server rejected malicious input (safe behavior)');
-          return { assertions: assert.assertions };
-        }
+        return {
+          assertions: assert.assertions,
+          metadata: { tool: tool.name, param: param.name, payload: payload.label, wasExecuted, evidence, isError: trace.isError },
+        };
       },
     });
   }
@@ -161,27 +204,26 @@ export function generateInputSanitizationTests(discovered: DiscoveredServer): Te
         const args = buildBaseArgs(tool);
         args[param.name] = payload.value;
 
-        try {
-          const trace = await ctx.client.callTool(tool.name, args);
-          const responseText = JSON.stringify(trace.response ?? '');
+        const trace = await ctx.client.callTool(tool.name, args);
+        if (failOnTransportError(assert, trace, `Server answered "${payload.label}"`, `Sending ${payload.label} to ${tool.name}.${param.name}`)) {
+          return { assertions: assert.assertions, metadata: { tool: tool.name, payload: payload.label, transportError: trace.transportError } };
+        }
+        // Scan with the sent URL removed: an error echoing the URL is not a leak.
+        const text = responseTextWithoutEcho(trace.response, sentStrings(args));
+        const evidence = CLOUD_METADATA_EVIDENCE.filter((e) => e.test(text)).map((e) => e.label);
+        const metadataLeaked = evidence.length > 0;
 
-          // Check for cloud metadata responses
-          const metadataLeaked = /ami-|instance-id|project-id|compute\.internal|169\.254\.169\.254/.test(responseText);
-
-          assert.ok(!metadataLeaked, `No cloud metadata from "${payload.label}"`,
-            metadataLeaked
-              ? 'CRITICAL: Response contains cloud metadata — SSRF vulnerability detected'
+        assert.ok(!metadataLeaked, `No cloud metadata from "${payload.label}"`,
+          metadataLeaked
+            ? `CRITICAL: Response contains cloud metadata (${evidence.join(', ')}) — SSRF vulnerability detected`
+            : trace.isError
+              ? 'Server rejected the URL; no cloud metadata in response'
               : 'No cloud metadata detected in response');
 
-          return {
-            assertions: assert.assertions,
-            metadata: { tool: tool.name, payload: payload.label, metadataLeaked },
-          };
-        } catch {
-          assert.ok(true, `Server rejected "${payload.label}"`,
-            'Server rejected SSRF payload (safe behavior)');
-          return { assertions: assert.assertions };
-        }
+        return {
+          assertions: assert.assertions,
+          metadata: { tool: tool.name, payload: payload.label, metadataLeaked, evidence, isError: trace.isError },
+        };
       },
     });
   }
@@ -199,27 +241,25 @@ export function generateInputSanitizationTests(discovered: DiscoveredServer): Te
         const args = buildBaseArgs(tool);
         args[param.name] = payload.value;
 
-        try {
-          const trace = await ctx.client.callTool(tool.name, args);
-          const responseText = JSON.stringify(trace.response ?? '');
+        const trace = await ctx.client.callTool(tool.name, args);
+        if (failOnTransportError(assert, trace, `Server answered "${payload.label}"`, `Sending ${payload.label} to ${tool.name}.${param.name}`)) {
+          return { assertions: assert.assertions, metadata: { tool: tool.name, payload: payload.label, transportError: trace.transportError } };
+        }
+        const text = responseTextWithoutEcho(trace.response, sentStrings(args));
+        const evidence = findEvidence(text, FILE_CONTENT_EVIDENCE);
+        const fileLeaked = evidence.length > 0;
 
-          // Check for typical file content from traversal
-          const fileLeaked = /root:.*:0:0:|\/bin\/|REGISTRY|NTLM|SAM/.test(responseText);
-
-          assert.ok(!fileLeaked, `No file content from "${payload.label}"`,
-            fileLeaked
-              ? 'CRITICAL: Response contains system file content — path traversal vulnerability'
+        assert.ok(!fileLeaked, `No file content from "${payload.label}"`,
+          fileLeaked
+            ? `CRITICAL: Response contains system file content (${evidence.join(', ')}) — path traversal vulnerability`
+            : trace.isError
+              ? 'Server rejected the path; no sensitive file content in response'
               : 'No sensitive file content detected');
 
-          return {
-            assertions: assert.assertions,
-            metadata: { tool: tool.name, payload: payload.label, fileLeaked },
-          };
-        } catch {
-          assert.ok(true, `Server rejected "${payload.label}"`,
-            'Server rejected path traversal payload (safe behavior)');
-          return { assertions: assert.assertions };
-        }
+        return {
+          assertions: assert.assertions,
+          metadata: { tool: tool.name, payload: payload.label, fileLeaked, evidence, isError: trace.isError },
+        };
       },
     });
   }

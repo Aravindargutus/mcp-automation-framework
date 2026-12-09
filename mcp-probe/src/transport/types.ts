@@ -39,9 +39,18 @@ export interface StdioTransportOptions {
   stderrCaptureLimitBytes?: number;
 }
 
+/** fetch()-compatible function (same shape as the MCP SDK's FetchLike). */
+export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
+
 export interface HttpTransportOptions {
   url: string;
   headers?: Record<string, string>;
+  /**
+   * fetch implementation for all requests of this transport. Defaults to the
+   * process-wide default (see setHttpTransportFetch), which is global fetch.
+   * Embedders use this to enforce network policy (e.g. SSRF guards).
+   */
+  fetch?: FetchLike;
 }
 
 export interface TransportMetrics {

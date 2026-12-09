@@ -19,6 +19,13 @@ import {
 } from '../suite/workflow/output-resolver.js';
 import { fillRequiredFields, type SchemaContext } from './schema-aware-builder.js';
 import { extractResourceFamily, singularize } from '../suite/workflow/crud-patterns.js';
+import {
+  guardStepInputs,
+  isMutatingOperation,
+  isParentReferencePath,
+  isCreatedRecordFamily,
+  CREATED_ID_KEY,
+} from '../suite/workflow/mutation-guard.js';
 import type { StepSummary } from './types.js';
 
 // === Types ===
@@ -44,6 +51,8 @@ export interface StepPlan {
   isReady: boolean;
   unresolvedInputs: string[];
   planningNotes: string[];
+  /** Why the step must not run at all (set by the mutation guard). */
+  skipReason?: string;
 }
 
 export interface ValidationResult {
@@ -221,9 +230,11 @@ export async function executeStepWithPIV(
         );
         planningNotes.push(`LLM diagnosis: ${diagnosis.diagnosis}`);
         if (diagnosis.shouldRetry && diagnosis.suggestedFix) {
-          // Apply LLM fix to both current args AND argsTemplate (persist across retries)
-          deepMerge(plan.resolvedArgs, diagnosis.suggestedFix);
-          deepMerge(step.argsTemplate as Record<string, unknown>, diagnosis.suggestedFix);
+          // Apply LLM fix to both current args AND argsTemplate (persist across retries).
+          // Routing containers and ID fields are never taken from the LLM: they
+          // decide which record the call touches and must come from this run's data.
+          mergeLLMFix(plan.resolvedArgs, diagnosis.suggestedFix);
+          mergeLLMFix(step.argsTemplate as Record<string, unknown>, diagnosis.suggestedFix);
           lastResult.isRetriable = true;
           planningNotes.push('LLM suggested fix applied, retrying');
         }
@@ -249,42 +260,101 @@ export async function executeStepWithPIV(
 /**
  * Additive-only merge of LLM-generated args into resolved args.
  * NEVER overwrites existing values — inputMappings take priority.
- * NEVER merges path_variables or query_params — those are URL routing
+ * NEVER merges path_variables/path_params or query_params — those are URL routing
  * segments that need real data from inputMappings/workflow, not LLM guesses.
  * For nested objects, recursively merges without overwriting.
  * Arrays are NOT merged — update operations use minimal payloads (empty {} or {id})
  * and adding LLM fields to array items causes regressions (duplicate labels, fake IDs).
  * Allows override of known placeholder values (e.g., "test-value") that never succeed.
  */
-const LLM_MERGE_BLOCKED_KEYS = new Set(['path_variables', 'query_params', 'headers']);
+const LLM_MERGE_BLOCKED_KEYS = new Set(['path_variables', 'path_params', 'query_params', 'headers']);
 const PLACEHOLDER_VALUES = new Set(['test-value', 'test-id-placeholder', 'placeholder']);
+
+/**
+ * Keys that would reach or replace an object's prototype when assigned or
+ * read through. LLM and server JSON can carry them as own keys (JSON.parse
+ * creates an own `__proto__`), so every merge/copy of such data skips them.
+ */
+const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Own (never inherited) value of `key` on `obj`. */
+function ownValue(obj: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+/** Deep JSON clone that drops prototype-reaching keys at every depth. */
+function safeJsonClone(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value ?? null), (key, v) => (UNSAFE_MERGE_KEYS.has(key) ? undefined : v));
+}
 
 function mergeLLMArgs(
   target: Record<string, unknown>,
   llmArgs: Record<string, unknown>,
+  blockIdKeys = false,
+  depth = 0,
 ): void {
   for (const [key, llmValue] of Object.entries(llmArgs)) {
+    if (UNSAFE_MERGE_KEYS.has(key)) continue;
     // Never let the LLM fill URL routing params — they need real IDs/values
-    if (LLM_MERGE_BLOCKED_KEYS.has(key)) continue;
+    if (depth === 0 && LLM_MERGE_BLOCKED_KEYS.has(key)) continue;
+    // For mutating steps the LLM never supplies IDs: the target must be this run's record.
+    if (blockIdKeys && ID_LIKE_FIELD.test(key)) continue;
 
-    const existing = target[key];
+    const existing = ownValue(target, key);
 
     if (existing === undefined || existing === null || isPlaceholder(existing)) {
       // No existing value or placeholder — use LLM's value (deep clone to avoid shared refs)
-      target[key] = JSON.parse(JSON.stringify(llmValue));
+      const cloned = safeJsonClone(llmValue);
+      target[key] = blockIdKeys ? stripIdKeys(cloned) : cloned;
     } else if (
       typeof existing === 'object' && !Array.isArray(existing) &&
       typeof llmValue === 'object' && !Array.isArray(llmValue) &&
       llmValue !== null
     ) {
       // Both are objects — recurse but NEVER overwrite existing leaves
-      mergeLLMArgs(existing as Record<string, unknown>, llmValue as Record<string, unknown>);
+      mergeLLMArgs(existing as Record<string, unknown>, llmValue as Record<string, unknown>, blockIdKeys, depth + 1);
     }
     // else: existing non-placeholder scalar or array — keep it (inputMapping wins).
     // Arrays are intentionally NOT merged: update operations rely on minimal payloads
     // (e.g., layouts: [{}], fields: [{id}]) and injecting LLM fields causes failures
     // (duplicate labels, invalid nested IDs). LLM arrays are only used when the key
     // is entirely missing from the target.
+  }
+}
+
+/** Remove ID-like keys at any depth (used for LLM output on mutating steps). */
+function stripIdKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripIdKeys);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (ID_LIKE_FIELD.test(k) || UNSAFE_MERGE_KEYS.has(k)) continue;
+      out[k] = stripIdKeys(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Merge an LLM-suggested error fix. Like deepMerge (fix values win), but the
+ * LLM may not touch routing containers (LLM_MERGE_BLOCKED_KEYS) or any
+ * ID-like field at any depth: those choose which record the call acts on.
+ */
+function mergeLLMFix(target: Record<string, unknown>, fix: Record<string, unknown>, depth = 0): void {
+  for (const [key, fixVal] of Object.entries(fix)) {
+    if (UNSAFE_MERGE_KEYS.has(key)) continue;
+    if (depth === 0 && LLM_MERGE_BLOCKED_KEYS.has(key)) continue;
+    if (ID_LIKE_FIELD.test(key)) continue;
+    const tgtVal = ownValue(target, key);
+    if (
+      fixVal !== null && typeof fixVal === 'object' && !Array.isArray(fixVal) &&
+      tgtVal !== null && typeof tgtVal === 'object' && !Array.isArray(tgtVal)
+    ) {
+      mergeLLMFix(tgtVal as Record<string, unknown>, fixVal as Record<string, unknown>, depth + 1);
+    } else {
+      target[key] = stripIdKeys(safeJsonClone(fixVal));
+    }
   }
 }
 
@@ -324,10 +394,23 @@ async function planStep(
   planningNotes: string[],
   llm?: LLMIntentAnalyzer,
 ): Promise<StepPlan> {
+  // Mutating steps (update, tag, other, delete, ...) may only act on the record
+  // this run created; fetched IDs are allowed only as parent references.
+  const guard = guardStepInputs(step, outputStore);
+  if (guard.skipReason) {
+    return {
+      resolvedArgs: deepCloneArgs(step.argsTemplate),
+      isReady: false,
+      unresolvedInputs: [],
+      planningNotes: [guard.skipReason],
+      skipReason: guard.skipReason,
+    };
+  }
+
   // Resolve args from template + output store
   const { resolved, unresolved } = resolveStepArgs(
     step.argsTemplate,
-    step.inputMappings,
+    guard.mappings,
     outputStore,
   );
 
@@ -365,7 +448,7 @@ async function planStep(
       );
 
       if (llmResult.confidence >= 0.3) {
-        mergeLLMArgs(resolved, llmResult.plannedArgs);
+        mergeLLMArgs(resolved, llmResult.plannedArgs, isMutatingOperation(step.operation));
         planningNotes.push(`LLM-planned args (confidence: ${llmResult.confidence.toFixed(2)}): ${llmResult.reasoning}`);
       } else {
         planningNotes.push(`LLM args skipped (low confidence: ${llmResult.confidence.toFixed(2)})`);
@@ -380,7 +463,7 @@ async function planStep(
     enhanceWithSchemaArgs(resolved, tool.inputSchema, step, planningNotes);
     deepEnhanceContainers(resolved, tool.inputSchema, step, planningNotes);
     // Inject real IDs into nested reference arrays (profiles[0].id, roles[0].id, etc.)
-    injectIdsIntoNestedRefArrays(resolved, tool.inputSchema, outputStore, planningNotes);
+    injectIdsIntoNestedRefArrays(resolved, tool.inputSchema, outputStore, planningNotes, step);
     preValidateArgs(resolved, tool.inputSchema, step, planningNotes);
   }
 
@@ -497,10 +580,11 @@ function validateStep(
     }
   }
 
-  // For successful non-create steps, scan the response for entity IDs.
-  // This captures IDs from "other" steps like Add_Tags, so downstream tools
-  // (Get_Record_Count_For_Tag, Update_Tag) get the fresh ID instead of a stale one.
-  if (step.operation !== 'create') {
+  // For successful read/list/search steps, scan the response for an entity ID
+  // and keep it as fetched_<family>_id. These are IDs of pre-existing records:
+  // the mutation guard only lets later steps use them for reads or as parent
+  // references. Mutating steps' responses are not scanned (they echo the target).
+  if (step.operation !== 'create' && !isMutatingOperation(step.operation)) {
     const dynamicId = scanResponseForId(unwrapped);
     if (dynamicId !== undefined && dynamicId !== null) {
       // Extract entity family from entityHint (preferred) or tool name (fallback)
@@ -630,7 +714,7 @@ function buildSkippedResult(
       status: 'skipped',
       durationMs: 0,
       isError: false,
-      errorMessage: `Unresolved inputs: ${plan.unresolvedInputs.join(', ')}`,
+      errorMessage: plan.skipReason ?? `Unresolved inputs: ${plan.unresolvedInputs.join(', ')}`,
       inputArgs: truncateForTransport(plan.resolvedArgs),
     },
     pivPhases,
@@ -717,8 +801,9 @@ function truncateForTransport(value: unknown): Record<string, unknown> | undefin
  */
 function deepMerge(target: Record<string, unknown>, source: Record<string, unknown>): void {
   for (const key of Object.keys(source)) {
+    if (UNSAFE_MERGE_KEYS.has(key)) continue;
     const srcVal = source[key];
-    const tgtVal = target[key];
+    const tgtVal = ownValue(target, key);
 
     if (
       srcVal !== null && typeof srcVal === 'object' && !Array.isArray(srcVal) &&
@@ -732,11 +817,15 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
     ) {
       // Source is an object but target has nothing — deep-clone to avoid shared reference.
       // Without this, mutations to the merged object would affect both source and target.
-      target[key] = JSON.parse(JSON.stringify(srcVal));
+      target[key] = safeJsonClone(srcVal);
     } else {
       target[key] = srcVal;
     }
   }
+}
+
+function deepCloneArgs(value: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -748,7 +837,9 @@ function sleep(ms: number): Promise<void> {
 /** Regex for ID-like fields that need real IDs — never fill with generated values.
  * Matches: id, ids, record_id, recordID, territory_id, cvid, layout_id, fieldId, etc.
  */
-const ID_LIKE_FIELD = /^(id|ids|cvid)$|[_]id$|Id$|ID$|_ids$/i;
+// id/ids/cvid, snake_case _id/_ids, camelCase Id/ID/Ids/IDs. Case-sensitive camelCase
+// so ordinary words ending in "id" (valid, paid, grid) aren't treated as IDs.
+const ID_LIKE_FIELD = /^(?:[iI][dD][sS]?|cvid|CVID)$|_[iI][dD][sS]?$|[a-z0-9](?:Id|ID)s?$/;
 
 /** Matches response-only audit fields that should not be sent in create/update requests */
 const AUDIT_FIELD = /^(created_by|modified_by|created_time|modified_time|Created_By|Modified_By|Created_Time|Modified_Time)$/i;
@@ -922,7 +1013,11 @@ function injectIdsIntoNestedRefArrays(
   inputSchema: Record<string, unknown>,
   outputStore: Map<string, unknown>,
   planningNotes: string[],
+  step: WorkflowStepDef,
 ): void {
+  // Body IDs of a mutating step are never parent references, so only IDs this
+  // run created may be injected there (see findBestIdFromStore).
+  const policy: IdLookupPolicy = { step, allowFetched: !isMutatingOperation(step.operation) };
   const body = resolved.body as Record<string, unknown> | undefined;
   if (!body || typeof body !== 'object') return;
 
@@ -968,11 +1063,12 @@ function injectIdsIntoNestedRefArrays(
           for (const nestedItem of propVal) {
             if (!nestedItem || typeof nestedItem !== 'object' || Array.isArray(nestedItem)) continue;
             const nestedRecord = nestedItem as Record<string, unknown>;
-            if (nestedRecord.id !== undefined && nestedRecord.id !== null) continue; // Already has ID
+            // Already has a real ID (placeholders, e.g. from the LLM, count as missing)
+            if (nestedRecord.id !== undefined && nestedRecord.id !== null && !isPlaceholder(nestedRecord.id)) continue;
 
             // Use the array key as resource family hint (e.g., "profiles" → "profile")
             const family = singularize(propKey.toLowerCase());
-            const realId = findBestIdFromStore(outputStore, family);
+            const realId = findBestIdFromStore(outputStore, family, policy);
             if (realId !== undefined && realId !== null) {
               nestedRecord.id = realId;
               planningNotes.push(`Injected ${family} ID into body.${arrayKey}[].${propKey}[].id = ${JSON.stringify(realId)}`);
@@ -981,7 +1077,7 @@ function injectIdsIntoNestedRefArrays(
         } else if (propVal === undefined || (Array.isArray(propVal) && propVal.length === 0)) {
           // Array is empty or missing — create an item with the ID
           const family = singularize(propKey.toLowerCase());
-          const realId = findBestIdFromStore(outputStore, family);
+          const realId = findBestIdFromStore(outputStore, family, policy);
           if (realId !== undefined && realId !== null) {
             record[propKey] = [{ id: realId }];
             planningNotes.push(`Created body.${arrayKey}[].${propKey} with ${family} ID = ${JSON.stringify(realId)}`);
@@ -1009,10 +1105,10 @@ function injectIdsIntoNestedRefArrays(
     for (const item of val) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const record = item as Record<string, unknown>;
-      if (record.id !== undefined && record.id !== null) continue;
+      if (record.id !== undefined && record.id !== null && !isPlaceholder(record.id)) continue;
 
       const family = singularize(key.toLowerCase());
-      const realId = findBestIdFromStore(outputStore, family);
+      const realId = findBestIdFromStore(outputStore, family, policy);
       if (realId !== undefined && realId !== null) {
         record.id = realId;
         planningNotes.push(`Injected ${family} ID into body.${key}[].id = ${JSON.stringify(realId)}`);
@@ -1164,10 +1260,11 @@ function tryDeterministicFix(
   errorMessage: string,
   resolvedArgs: Record<string, unknown>,
   inputSchema: Record<string, unknown>,
-  _step: WorkflowStepDef,
+  step: WorkflowStepDef,
   outputStore?: Map<string, unknown>,
 ): { fixApplied: string } | null {
   const error = parseStructuredError(errorMessage);
+  const mutating = isMutatingOperation(step.operation);
 
   // Structured error fixes (require a parsed error code)
   if (error?.code) {
@@ -1211,7 +1308,7 @@ function tryDeterministicFix(
           // For 'id' fields, determine the resource family from the nearest array key
           // in the json_path (e.g., "profiles[0].id" → family = "profile").
           const family = singularize(targetObj.nearestArrayKey.toLowerCase());
-          const realId = findBestIdFromStore(outputStore, family);
+          const realId = findBestIdFromStore(outputStore, family, { step, allowFetched: !mutating });
           if (realId !== undefined) {
             targetObj.obj[fieldName] = realId;
             return { fixApplied: `Injected ${family} ID into body path ${error.jsonPath} = ${JSON.stringify(realId)}` };
@@ -1419,7 +1516,9 @@ function tryDeterministicFix(
             if (isSynthetic) {
               // Try to find a real ID from the output store
               const family = key.replace(/^(id|record_id)$/i, 'record').replace(/_id$/i, '');
-              const realId = findBestIdFromStore(outputStore, family);
+              // Mutating steps: fetched IDs only for parent references (e.g. portal_id).
+              const allowFetched = !mutating || isParentReferencePath(`path_variables.${key}`, step);
+              const realId = findBestIdFromStore(outputStore, family, { step, allowFetched });
               if (realId !== undefined && realId !== val) {
                 pathVars[key] = realId;
                 return { fixApplied: `Replaced synthetic path_variables.${key}="${val}" with real ID "${realId}" from output store` };
@@ -1437,7 +1536,7 @@ function tryDeterministicFix(
             const isSynthetic = val === 'MCPProbeTest' || val === 'test-id-placeholder' || val.startsWith('MCPProbeTest');
             if (isSynthetic) {
               const family = key.replace(/^(id|record_id)$/i, 'record').replace(/_id$/i, '');
-              const realId = findBestIdFromStore(outputStore, family);
+              const realId = findBestIdFromStore(outputStore, family, { step, allowFetched: !mutating });
               if (realId !== undefined && realId !== val) {
                 queryParams[key] = realId;
                 return { fixApplied: `Replaced synthetic query_params.${key}="${val}" with real ID "${realId}" from output store` };
@@ -1452,28 +1551,51 @@ function tryDeterministicFix(
   return null;
 }
 
+interface IdLookupPolicy {
+  /** The step the ID is for (decides which families createdRecordId may stand in for). */
+  step: WorkflowStepDef;
+  /** Whether IDs of pre-existing records (fetched_*) may be used. */
+  allowFetched: boolean;
+}
+
 /**
  * Find the best matching ID from the output store for a given resource family.
  * Tries exact match first (fetched_{family}_id), then scans for suffix matches,
  * then falls back to createdRecordId.
+ *
+ * fetched_* IDs (pre-existing records) are only used when the policy allows
+ * it. createdRecordId is only used for the generic record family or the
+ * step's own resource — never as the ID of some other entity type.
  */
-function findBestIdFromStore(outputStore: Map<string, unknown>, family: string): unknown {
-  // Exact match
-  const exactKey = `fetched_${family}_id`;
-  const exactVal = outputStore.get(exactKey);
-  if (exactVal !== undefined && exactVal !== null) return exactVal;
+function findBestIdFromStore(outputStore: Map<string, unknown>, family: string, policy: IdLookupPolicy): unknown {
+  if (policy.allowFetched) {
+    // Exact match
+    const exactKey = `fetched_${family}_id`;
+    const exactVal = outputStore.get(exactKey);
+    if (exactVal !== undefined && exactVal !== null) return exactVal;
 
-  // Suffix scan
-  for (const [k, v] of outputStore.entries()) {
-    if (k.endsWith(`_${family}_id`) && v !== undefined && v !== null) {
-      return v;
+    // Suffix scan
+    for (const [k, v] of outputStore.entries()) {
+      if (k.startsWith('fetched_') && k.endsWith(`_${family}_id`) && v !== undefined && v !== null) {
+        return v;
+      }
     }
   }
 
-  // Fallback to the primary record ID
-  const recordId = outputStore.get('createdRecordId');
-  if (recordId !== undefined && recordId !== null) return recordId;
+  // Fallback to this run's own record — only where it is the right entity type
+  if (isCreatedRecordFamily(family, policy.step)) {
+    const recordId = getExact(outputStore, CREATED_ID_KEY);
+    if (recordId !== undefined && recordId !== null) return recordId;
+  }
 
+  return undefined;
+}
+
+/** Exact-key lookup (IdRegistry.get would fall back to same-family keys). */
+function getExact(store: Map<string, unknown>, key: string): unknown {
+  for (const [k, v] of store.entries()) {
+    if (k === key) return v;
+  }
   return undefined;
 }
 

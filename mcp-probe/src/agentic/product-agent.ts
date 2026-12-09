@@ -21,7 +21,8 @@ import { createTransport } from './transport-factory.js';
 import { executeStepWithPIV } from './piv-loop.js';
 import type { LLMIntentAnalyzer } from './piv-loop.js';
 import { LLMIntentAnalyzerImpl } from '../llm/intent-analyzer.js';
-import { IdRegistry, hasCreatedRecordId, isDestructiveOperation } from '../suite/workflow/id-registry.js';
+import { IdRegistry, hasCreatedRecordId } from '../suite/workflow/id-registry.js';
+import { guardStepInputs } from '../suite/workflow/mutation-guard.js';
 import type { ToolDependencyProfile } from '../suite/workflow/schema-dependency-analyzer.js';
 import type {
   AgenticRunCallbacks,
@@ -263,6 +264,7 @@ async function executeEntityWorkflow(
               status: 'skipped',
               durationMs: 0,
               isError: false,
+              errorMessage: 'Skipped: the create step failed, so there is no record for this step to use',
             };
             stepSummaries.push(skipped);
             callbacks.onStepEnd?.(productName, entityName, skipped);
@@ -288,6 +290,8 @@ async function executeEntityWorkflow(
   } finally {
     // Always run cleanup steps
     for (const cleanupStep of workflow.cleanupSteps) {
+      // The main steps may already have deleted the record with this tool.
+      if (stepSummaries.some((s) => s.toolName === cleanupStep.toolName && s.status === 'passed')) continue;
       await executeCleanupStep(cleanupStep, client, outputStore);
     }
   }
@@ -338,16 +342,19 @@ async function executeStepWithCallbacks(
 ): Promise<StepSummary> {
   callbacks.onStepStart?.(productName, entityName, step.operation, step.toolName);
 
-  // Deletes only target the record this run created. Without it, their ID
-  // inputs could resolve to a fetched (real, pre-existing) record.
-  if (isDestructiveOperation(step.operation) && !hasCreatedRecordId(outputStore)) {
+  // Mutating steps (update, tag, other, delete, ...) only act on the record
+  // this run created. Without it, their ID inputs could resolve to a fetched
+  // (real, pre-existing) record. Pre-skipped non-CRUD tools also stop here.
+  // (planStep in the PIV loop applies the same guard on every attempt.)
+  const guard = guardStepInputs(step, outputStore);
+  if (guard.skipReason) {
     const skipped: StepSummary = {
       operation: step.operation,
       toolName: step.toolName,
       status: 'skipped',
       durationMs: 0,
       isError: false,
-      errorMessage: 'Skipped: this run did not create a record to delete',
+      errorMessage: guard.skipReason,
     };
     callbacks.onStepEnd?.(productName, entityName, skipped);
     return skipped;
@@ -384,10 +391,12 @@ async function executeCleanupStep(
   // same-family keys (e.g. fetched_record_id from a list call), so check the
   // exact key: otherwise cleanup could delete a pre-existing, real record.
   if (!hasCreatedRecordId(outputStore)) return;
+  const guard = guardStepInputs(step, outputStore);
+  if (guard.skipReason) return;
 
   const { resolved, unresolved } = resolveStepArgs(
     step.argsTemplate,
-    step.inputMappings,
+    guard.mappings,
     outputStore,
   );
 

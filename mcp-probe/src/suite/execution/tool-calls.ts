@@ -11,6 +11,7 @@ import { AssertHelper } from '../types.js';
 import type { DiscoveredServer, DiscoveredTool } from '../../client/mcp-client.js';
 import type { ServerConfig } from '../../config/schema.js';
 import { generateValidValue } from '../schema/fuzzer.js';
+import { failOnTransportError } from '../error-handling/transport-failure.js';
 
 function truncateResponse(obj: unknown, maxLen = 2048): unknown {
   try {
@@ -53,6 +54,15 @@ export function generateToolCallTests(discovered: DiscoveredServer, _serverConfi
 
         try {
           const trace = await ctx.client.callTool(tool.name, args);
+
+          if (failOnTransportError(assert, trace, 'Tool call completed without transport error', `Calling "${tool.name}" with valid args`)) {
+            metadata = {
+              input: { method: 'tools/call', params: { name: tool.name, arguments: args } },
+              expected: { description: 'Response with content array, isError=false' },
+              actual: { transportError: trace.transportError, durationMs: trace.durationMs },
+            };
+            return { assertions: assert.assertions, metadata };
+          }
 
           assert.ok(
             !trace.isError,
@@ -117,6 +127,14 @@ export function generateToolCallTests(discovered: DiscoveredServer, _serverConfi
 
         try {
           const trace = await ctx.client.callTool(tool.name, args);
+          if (failOnTransportError(assert, trace, 'Tool call completed', `Calling "${tool.name}" with valid args`)) {
+            metadata = {
+              input: { method: 'tools/call', params: { name: tool.name, arguments: args } },
+              expected: { description: 'Each content item has type field (text/image/resource) with corresponding data fields' },
+              actual: { transportError: trace.transportError, durationMs: trace.durationMs },
+            };
+            return { assertions: assert.assertions, metadata };
+          }
           const result = trace.response as Record<string, unknown> | undefined;
           const content = result?.content as Array<Record<string, unknown>> | undefined;
 
@@ -206,6 +224,14 @@ export function generateToolCallTests(discovered: DiscoveredServer, _serverConfi
 
         try {
           const trace = await ctx.client.callTool(tool.name, args);
+          if (failOnTransportError(assert, trace, 'Tool call completed', `Calling "${tool.name}" with valid args`)) {
+            metadata = {
+              input: { method: 'tools/call', params: { name: tool.name, arguments: args } },
+              expected: { description: 'Response under 30s (ideal: under 5s)' },
+              actual: { transportError: trace.transportError, durationMs: trace.durationMs },
+            };
+            return { assertions: assert.assertions, metadata };
+          }
           assert.warn(
             trace.durationMs < 30_000,
             'response-under-30s',

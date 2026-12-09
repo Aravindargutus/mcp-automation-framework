@@ -82,6 +82,8 @@ export interface WorkflowStepDef {
   outputMappings: OutputMapping[];
   inputMappings: InputMapping[];
   entityHint?: string | null;  // Tool's entity hint for resource family detection in PIV loop
+  /** Set at generation time when the step must not run (e.g. a non-CRUD tool that may change real data). */
+  skipReason?: string;
 }
 
 export interface WorkflowDefinition {
@@ -123,4 +125,10 @@ export interface WorkflowConfig {
   maxEntities: number;
   modules?: string[];
   testDataOverrides?: Record<string, Record<string, unknown>>;
+  /**
+   * Run non-CRUD ('other') tools whose names do not mark them read-only
+   * (send, convert, transfer, ...). Default false: they are listed as skipped.
+   * Even when enabled they may only target records this run created.
+   */
+  runNonCrudTools?: boolean;
 }

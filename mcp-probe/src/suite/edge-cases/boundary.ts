@@ -12,6 +12,7 @@ import { AssertHelper } from '../types.js';
 import type { DiscoveredServer, DiscoveredTool } from '../../client/mcp-client.js';
 import type { ServerConfig } from '../../config/schema.js';
 import { generateValidValue } from '../schema/fuzzer.js';
+import { describeTransportFailure, failOnTransportError } from '../error-handling/transport-failure.js';
 
 function truncateResponse(obj: unknown, maxLen = 2048): unknown {
   try {
@@ -71,7 +72,9 @@ export function generateBoundaryTests(discovered: DiscoveredServer, _serverConfi
       try {
         const trace = await ctx.client.callTool(firstTool.name, {});
 
-        if (required.length === 0) {
+        if (failOnTransportError(assert, trace, 'Server answered empty args', `Calling "${firstTool.name}" with {}`)) {
+          // Already failed: the call hung or the transport broke.
+        } else if (required.length === 0) {
           assert.ok(
             !trace.isError,
             'Tool with no required fields accepts empty args',
@@ -80,13 +83,13 @@ export function generateBoundaryTests(discovered: DiscoveredServer, _serverConfi
               : `FAIL: Tool "${firstTool.name}" has no required fields but returned isError=true for empty args — should accept {}`,
           );
         } else {
-          const handled = trace.isError || trace.response !== undefined;
+          const handled = !trace.transportError;
           assert.ok(
             handled,
             'Server handled empty args gracefully',
             handled
               ? `PASS: Server handled empty args for "${firstTool.name}" without crashing — returned ${trace.isError ? 'error (expected, has required fields)' : 'response'}`
-              : `FAIL: Server returned neither error nor response when "${firstTool.name}" received empty args`,
+              : `FAIL: ${describeTransportFailure(trace.transportError!)}`,
           );
         }
         metadata = {
@@ -126,13 +129,13 @@ export function generateBoundaryTests(discovered: DiscoveredServer, _serverConfi
 
         try {
           const trace = await ctx.client.callTool(tool.name, args);
-          const handled = trace.isError || trace.response !== undefined;
+          const handled = !trace.transportError;
           assert.ok(
             handled,
             'Server handled unicode input without crash',
             handled
               ? `PASS: Server processed unicode input for "${tool.name}.${paramName}" without crashing`
-              : `FAIL: Server returned neither error nor response for unicode input — may indicate a parsing issue`,
+              : `FAIL: ${describeTransportFailure(trace.transportError!)}`,
           );
           assert.info('behavior', trace.isError
             ? `Server returned error for unicode input (acceptable — may not support multi-script strings)`
@@ -176,13 +179,13 @@ export function generateBoundaryTests(discovered: DiscoveredServer, _serverConfi
 
         try {
           const trace = await ctx.client.callTool(tool.name, args);
-          const handled = trace.isError || trace.response !== undefined;
+          const handled = !trace.transportError;
           assert.ok(
             handled,
             'Server handled large input without crash',
             handled
               ? `PASS: Server processed 10KB string input for "${tool.name}.${paramName}" without crashing`
-              : `FAIL: Server returned neither error nor response for 10KB input — may indicate buffer/memory issue`,
+              : `FAIL: ${describeTransportFailure(trace.transportError!)}`,
           );
           assert.info('behavior', trace.isError
             ? `Server returned error for large input (acceptable — may enforce size limits)`
@@ -227,13 +230,13 @@ export function generateBoundaryTests(discovered: DiscoveredServer, _serverConfi
 
         try {
           const trace = await ctx.client.callTool(tool.name, args);
-          const handled = trace.isError || trace.response !== undefined;
+          const handled = !trace.transportError;
           assert.ok(
             handled,
             'Server handled special characters without crash',
             handled
               ? `PASS: Server processed control characters (newline, tab, carriage return, null byte) without crashing`
-              : `FAIL: Server returned neither error nor response for special character input`,
+              : `FAIL: ${describeTransportFailure(trace.transportError!)}`,
           );
           metadata = {
             input: { method: 'tools/call', params: { name: tool.name, arguments: args } },
@@ -272,15 +275,15 @@ export function generateBoundaryTests(discovered: DiscoveredServer, _serverConfi
 
       try {
         const trace = await ctx.client.callTool(firstTool.name, args);
-        const handled = trace.isError || trace.response !== undefined;
+        const handled = !trace.transportError;
         assert.ok(
           handled,
           'Server handled extra fields without crash',
           handled
             ? `PASS: Server processed request with extra undeclared fields without crashing`
-            : `FAIL: Server returned neither error nor response when extra unknown fields were included`,
+            : `FAIL: ${describeTransportFailure(trace.transportError!)}`,
         );
-        assert.warn(
+        if (handled) assert.warn(
           !trace.isError,
           'extra-fields-accepted',
           !trace.isError
@@ -322,6 +325,17 @@ export function generateBoundaryTests(discovered: DiscoveredServer, _serverConfi
       try {
         const trace1 = await ctx.client.callTool(firstTool.name, args);
         const trace2 = await ctx.client.callTool(firstTool.name, args);
+
+        const failed1 = failOnTransportError(assert, trace1, 'Call 1 answered', `First call to "${firstTool.name}"`);
+        const failed2 = failOnTransportError(assert, trace2, 'Call 2 answered', `Second call to "${firstTool.name}"`);
+        if (failed1 || failed2) {
+          metadata = {
+            input: { method: 'tools/call', params: { name: firstTool.name, arguments: args }, note: 'Called twice with identical args' },
+            expected: { description: 'Both calls return consistent results' },
+            actual: { call1: trace1.transportError ?? 'answered', call2: trace2.transportError ?? 'answered' },
+          };
+          return { assertions: assert.assertions, metadata };
+        }
 
         const sameErrorStatus = trace1.isError === trace2.isError;
         assert.ok(

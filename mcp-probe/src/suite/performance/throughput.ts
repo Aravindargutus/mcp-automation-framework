@@ -48,8 +48,10 @@ export function generateThroughputTests(
 
       const promises = Array.from({ length: totalCalls }, async () => {
         try {
-          await ctx.client.callTool(tool.name, args);
-          successCount++;
+          const trace = await ctx.client.callTool(tool.name, args);
+          // callTool never throws: a timeout or dropped connection shows up here.
+          if (trace.transportError) errorCount++;
+          else successCount++;
         } catch {
           errorCount++;
         }
