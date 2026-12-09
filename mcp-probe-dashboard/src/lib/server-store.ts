@@ -5,12 +5,18 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
 import { join } from 'path';
 import type { ServerConfig } from './probe-client';
+import { urlOrigin } from './security';
 
 export interface OAuthTokens {
   accessToken: string;
   refreshToken?: string;
   expiresAt?: number;
   tokenType?: string;
+  /**
+   * Origin (scheme://host:port) of the MCP server the token was issued for.
+   * Tokens are only sent to a server whose URL has this origin.
+   */
+  resourceOrigin?: string;
 }
 
 const DATA_DIR = join(process.cwd(), 'src', 'data');
@@ -93,8 +99,30 @@ function saveTokens(): void {
 
 loadTokens();
 
+/**
+ * Token status lookup by name. Do not use this to build request credentials —
+ * use getOAuthTokensForServer(), which checks the destination.
+ */
 export function getOAuthTokens(serverName: string): OAuthTokens | undefined {
   return oauthTokens[serverName];
+}
+
+/**
+ * Return the stored OAuth tokens for `server` only if the server's URL has the
+ * origin the tokens are bound to. Tokens saved before origins were recorded are
+ * bound to the saved server's current URL (saving a new origin deletes them).
+ * Never returns tokens for stdio servers (no network destination).
+ */
+export function getOAuthTokensForServer(
+  server: Pick<ServerConfig, 'name' | 'transport'>,
+): OAuthTokens | undefined {
+  const tokens = oauthTokens[server.name];
+  if (!tokens) return undefined;
+  if (server.transport?.type === 'stdio') return undefined;
+  const target = urlOrigin(server.transport?.url);
+  if (!target) return undefined;
+  const bound = tokens.resourceOrigin ?? urlOrigin(getServer(server.name)?.transport?.url);
+  return bound === target ? tokens : undefined;
 }
 
 export function setOAuthTokens(serverName: string, tokens: OAuthTokens): void {
@@ -103,6 +131,7 @@ export function setOAuthTokens(serverName: string, tokens: OAuthTokens): void {
 }
 
 export function removeOAuthTokens(serverName: string): void {
+  if (!(serverName in oauthTokens)) return;
   delete oauthTokens[serverName];
   saveTokens();
 }

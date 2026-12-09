@@ -336,6 +336,12 @@ output:
   format: json            # json | html | junit
   dir: ./mcp-probe-results
 
+# Optional: CRUD workflow testing (creates, updates and deletes records)
+workflow:
+  enabled: false
+  maxEntities: 2
+  runNonCrudTools: false   # also run send/convert/transfer-style tools (see "Tool safety")
+
 # Optional: LLM-powered evaluation
 llmJudge:
   enabled: false
@@ -347,7 +353,7 @@ llmJudge:
 
 #### Tool safety
 
-The test suites only **call** tools classified as read-only. A tool counts as read-only when its name looks like a read (`get_*`, `list_*`, `search_*`, ...), or you list it under `toolSafety.readOnly`. Tools that look like writes, tools the server marks `destructiveHint: true`, and anything unclear are never called; tests that would call them are reported as **skipped** with the reason. Set `defaults.allowWriteFuzzing: true` only for a disposable test server: it lets every suite, including LLM-driven ones, call any tool. The opt-in `workflow` suite is the exception: enabling it is itself the opt-in to create/update/delete runs, and its cleanup only deletes records that run created.
+The test suites only **call** tools classified as read-only. A tool counts as read-only when its name looks like a read (`get_*`, `list_*`, `search_*`, ...), or you list it under `toolSafety.readOnly`. Tools that look like writes, tools the server marks `destructiveHint: true`, and anything unclear are never called; tests that would call them are reported as **skipped** with the reason. Set `defaults.allowWriteFuzzing: true` only for a disposable test server: it lets every suite, including LLM-driven ones, call any tool. The opt-in `workflow` suite is the exception: enabling it is itself the opt-in to create/update/delete runs, and its cleanup only deletes records that run created. Within it, non-CRUD tools that do not look read-only (send, convert, transfer, ...) are skipped unless `workflow.runNonCrudTools: true`, and even then they may only target records the run created.
 
 ### Authentication Types
 

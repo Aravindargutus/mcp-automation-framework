@@ -223,13 +223,18 @@ async function runServer(
   const suiteResults: SuiteResult[] = [];
 
   const transport = createTransport(serverConfig);
-  const client = new MCPProbeClient(transport, serverConfig);
+  // The client reads its request timeout from the server config; fall back to
+  // defaults.timeout.request so the global setting applies (incl. initialize).
+  const client = new MCPProbeClient(transport, withDefaultTimeout(serverConfig, config));
   let discovered: DiscoveredServer;
 
   // --- Connect and discover ---
   try {
     discovered = await client.connect();
   } catch (err) {
+    // connect() failed (initialize timeout, auth error, ...). The transport may
+    // already own a live child process — close it so it does not leak.
+    await safeDisconnect(client, transport);
     return {
       serverName: serverConfig.name,
       durationMs: Date.now() - serverStartTime,
@@ -241,120 +246,118 @@ async function runServer(
     };
   }
 
-  // --- Tool-call safety ---
-  // Tests only call tools classified as read-only unless the user opts in.
-  // Safe tools are listed first so tests that pick "the first tool" pick a safe one.
-  const allowWrite = config.defaults?.allowWriteFuzzing ?? false;
-  const toolCallPolicy = buildToolCallPolicy(discovered.tools, serverConfig.toolSafety, allowWrite);
-  discovered = {
-    ...discovered,
-    tools: [
-      ...discovered.tools.filter((t) => toolCallPolicy(t.name)),
-      ...discovered.tools.filter((t) => !toolCallPolicy(t.name)),
-    ],
-  };
-
-  // --- Build test context ---
-  const rawClient = client.getRawClient();
-  const requestTimeoutMs = serverConfig.timeout?.request ?? config.defaults?.timeout?.request ?? 120_000;
-  const testTimeoutMs = serverConfig.timeout?.test ?? config.defaults?.timeout?.test ?? 300_000;
-
-  // The policy in force for the suite currently running (undefined = no limit).
-  let activePolicy: ((toolName: string) => boolean) | undefined;
-  const baseContext: TestRunContext = {
-    client,
-    rawClient,
-    transport,
-    serverConfig,
-    discovered,
-    runId,
-    requestTimeoutMs,
-    assert: new AssertHelper(),
-    isToolCallable: (toolName) => activePolicy?.(toolName) ?? true,
-  };
-
-  // --- Run suites ---
-  const suiteIncludes = config.suites?.include ?? [
-    'protocol', 'schema', 'execution', 'error-handling', 'edge-cases', 'security',
-    ...(config.performance?.enabled ? ['performance'] : []),
-    ...(config.llmJudge?.enabled ? ['ai-evaluation'] : []),
-  ];
-  const suiteExcludes = config.suites?.exclude ?? [];
-  const suites = registry.getFiltered(suiteIncludes, suiteExcludes);
-
-  for (const suite of suites) {
-    if (!suite.isApplicable(discovered)) continue;
-
-    // The workflow suite is an explicit opt-in to create/update/delete runs,
-    // so it is the only suite that may call write tools.
-    activePolicy = suite.name === 'workflow' ? undefined : toolCallPolicy;
-    rawClient.setToolCallPolicy(activePolicy);
-
-    const suiteStartTime = Date.now();
-    const tests = suite.generateTests(discovered, serverConfig);
-
-    // Emit suite start
-    options.onSuiteStart?.(suite.name, serverConfig.name, tests.length);
-
-    // Suite setup
-    if (suite.setup) {
-      try {
-        await suite.setup(baseContext);
-      } catch (err) {
-        const failedResult: SuiteResult = {
-          suiteName: suite.name,
-          serverName: serverConfig.name,
-          durationMs: Date.now() - suiteStartTime,
-          tests: [],
-          passed: 0,
-          failed: 0,
-          skipped: 0,
-          errored: 1,
-        };
-        suiteResults.push(failedResult);
-        options.onSuiteEnd?.(suite.name, serverConfig.name, failedResult);
-        continue;
-      }
-    }
-
-    // Run tests
-    const testResults: TestResult[] = [];
-    for (const test of tests) {
-      options.onTestStart?.(test.id, test.name, suite.name, serverConfig.name);
-      const result = await runTestCase(test, baseContext, testTimeoutMs);
-      result.suiteName = suite.name;
-      testResults.push(result);
-      options.onTestEnd?.(result);
-    }
-
-    // Suite teardown
-    if (suite.teardown) {
-      try {
-        await suite.teardown(baseContext);
-      } catch {
-        // Best-effort teardown
-      }
-    }
-
-    const suiteResult: SuiteResult = {
-      suiteName: suite.name,
-      serverName: serverConfig.name,
-      durationMs: Date.now() - suiteStartTime,
-      tests: testResults,
-      passed: testResults.filter((t) => t.status === 'passed').length,
-      failed: testResults.filter((t) => t.status === 'failed').length,
-      skipped: testResults.filter((t) => t.status === 'skipped').length,
-      errored: testResults.filter((t) => t.status === 'errored').length,
-    };
-    suiteResults.push(suiteResult);
-    options.onSuiteEnd?.(suite.name, serverConfig.name, suiteResult);
-  }
-
-  // --- Disconnect ---
   try {
-    await client.disconnect();
-  } catch {
-    // Best-effort disconnect
+    // --- Tool-call safety ---
+    // Tests only call tools classified as read-only unless the user opts in.
+    // Safe tools are listed first so tests that pick "the first tool" pick a safe one.
+    const allowWrite = config.defaults?.allowWriteFuzzing ?? false;
+    const toolCallPolicy = buildToolCallPolicy(discovered.tools, serverConfig.toolSafety, allowWrite);
+    discovered = {
+      ...discovered,
+      tools: [
+        ...discovered.tools.filter((t) => toolCallPolicy(t.name)),
+        ...discovered.tools.filter((t) => !toolCallPolicy(t.name)),
+      ],
+    };
+
+    // --- Build test context ---
+    const rawClient = client.getRawClient();
+    const requestTimeoutMs = serverConfig.timeout?.request ?? config.defaults?.timeout?.request ?? 120_000;
+    const testTimeoutMs = serverConfig.timeout?.test ?? config.defaults?.timeout?.test ?? 300_000;
+
+    // The policy in force for the suite currently running (undefined = no limit).
+    let activePolicy: ((toolName: string) => boolean) | undefined;
+    const baseContext: TestRunContext = {
+      client,
+      rawClient,
+      transport,
+      serverConfig,
+      discovered,
+      runId,
+      requestTimeoutMs,
+      assert: new AssertHelper(),
+      isToolCallable: (toolName) => activePolicy?.(toolName) ?? true,
+    };
+
+    // --- Run suites ---
+    const suiteIncludes = config.suites?.include ?? [
+      'protocol', 'schema', 'execution', 'error-handling', 'edge-cases', 'security',
+      ...(config.performance?.enabled ? ['performance'] : []),
+      ...(config.llmJudge?.enabled ? ['ai-evaluation'] : []),
+    ];
+    const suiteExcludes = config.suites?.exclude ?? [];
+    const suites = registry.getFiltered(suiteIncludes, suiteExcludes);
+
+    for (const suite of suites) {
+      if (!suite.isApplicable(discovered)) continue;
+
+      // The workflow suite is an explicit opt-in to create/update/delete runs,
+      // so it is the only suite that may call write tools.
+      activePolicy = suite.name === 'workflow' ? undefined : toolCallPolicy;
+      rawClient.setToolCallPolicy(activePolicy);
+
+      const suiteStartTime = Date.now();
+      const tests = suite.generateTests(discovered, serverConfig);
+
+      // Emit suite start
+      options.onSuiteStart?.(suite.name, serverConfig.name, tests.length);
+
+      // Suite setup
+      if (suite.setup) {
+        try {
+          await suite.setup(baseContext);
+        } catch (err) {
+          const failedResult: SuiteResult = {
+            suiteName: suite.name,
+            serverName: serverConfig.name,
+            durationMs: Date.now() - suiteStartTime,
+            tests: [],
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            errored: 1,
+          };
+          suiteResults.push(failedResult);
+          options.onSuiteEnd?.(suite.name, serverConfig.name, failedResult);
+          continue;
+        }
+      }
+
+      // Run tests
+      const testResults: TestResult[] = [];
+      for (const test of tests) {
+        options.onTestStart?.(test.id, test.name, suite.name, serverConfig.name);
+        const result = await runTestCase(test, baseContext, testTimeoutMs);
+        result.suiteName = suite.name;
+        testResults.push(result);
+        options.onTestEnd?.(result);
+      }
+
+      // Suite teardown
+      if (suite.teardown) {
+        try {
+          await suite.teardown(baseContext);
+        } catch {
+          // Best-effort teardown
+        }
+      }
+
+      const suiteResult: SuiteResult = {
+        suiteName: suite.name,
+        serverName: serverConfig.name,
+        durationMs: Date.now() - suiteStartTime,
+        tests: testResults,
+        passed: testResults.filter((t) => t.status === 'passed').length,
+        failed: testResults.filter((t) => t.status === 'failed').length,
+        skipped: testResults.filter((t) => t.status === 'skipped').length,
+        errored: testResults.filter((t) => t.status === 'errored').length,
+      };
+      suiteResults.push(suiteResult);
+      options.onSuiteEnd?.(suite.name, serverConfig.name, suiteResult);
+    }
+  } finally {
+    // --- Disconnect --- (always, even if a suite throws)
+    await safeDisconnect(client, transport);
   }
 
   // --- Calculate score ---
@@ -375,6 +378,22 @@ async function runServer(
     suites: suiteResults,
     score,
   };
+}
+
+/**
+ * Best-effort disconnect that always tears down the transport (and therefore
+ * any child process it owns), even if the client-level disconnect throws.
+ */
+async function safeDisconnect(client: MCPProbeClient, transport: MCPTransport): Promise<void> {
+  try {
+    await client.disconnect();
+  } catch {
+    try {
+      await transport.close();
+    } catch {
+      // Best-effort
+    }
+  }
 }
 
 /**
@@ -431,4 +450,11 @@ export async function run(options: RunnerOptions): Promise<MCPProbeReport> {
     },
     servers: serverReports,
   };
+}
+
+/** Copy a server config, filling timeout.request from config.defaults when unset. */
+export function withDefaultTimeout(serverConfig: ServerConfig, config: MCPProbeConfig): ServerConfig {
+  const request = serverConfig.timeout?.request ?? config.defaults?.timeout?.request;
+  if (request === undefined) return serverConfig;
+  return { ...serverConfig, timeout: { ...serverConfig.timeout, request } } as ServerConfig;
 }

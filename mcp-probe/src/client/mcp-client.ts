@@ -10,6 +10,7 @@ import type { ServerConfig } from '../config/schema.js';
 import { SessionManager } from '../transport/session.js';
 import { RawMCPClient, type RawResponse } from './raw-client.js';
 import type { MCPTransport } from '../transport/types.js';
+import { ToolCallBlockedError } from '../suite/schema/tool-safety.js';
 
 // --- Discovered server state ---
 
@@ -69,6 +70,13 @@ export interface ToolCallTrace {
   response: unknown;
   isError: boolean;
   durationMs: number;
+  /**
+   * Set when the call failed below the JSON-RPC layer: the request timed out,
+   * the transport closed, or sending failed. Never set when the server answered
+   * (a JSON-RPC error or a result with isError: true), and never set when the
+   * tool-call safety policy blocked the call.
+   */
+  transportError?: { message: string; timedOut: boolean };
 }
 
 // --- Client ---
@@ -171,6 +179,7 @@ export class MCPProbeClient {
     const progressAfter = this.progressCollector.slice(progressBefore);
 
     if (response.error) {
+      const blocked = response.error instanceof ToolCallBlockedError;
       return {
         toolName,
         args,
@@ -178,6 +187,12 @@ export class MCPProbeClient {
         response: { error: response.error.message },
         isError: true,
         durationMs: response.durationMs,
+        ...(blocked ? {} : {
+          transportError: {
+            message: response.error.message,
+            timedOut: /timed out/i.test(response.error.message),
+          },
+        }),
       };
     }
 

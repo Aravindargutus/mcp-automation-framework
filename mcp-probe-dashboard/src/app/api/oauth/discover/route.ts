@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { discoverOAuthServerInfo } from '@modelcontextprotocol/sdk/client/auth.js';
-import { validateUrl, oauthLimiter, RateLimitError } from '@/lib/security';
+import { assertResolvesPublic, oauthLimiter, RateLimitError, sanitizeErrorMessage } from '@/lib/security';
+import { safeFetchFn } from '@/lib/safe-fetch';
 
 /**
  * POST /api/oauth/discover
@@ -31,15 +32,19 @@ export async function POST(req: Request) {
 
   // Validate URLs to prevent SSRF
   try {
-    validateUrl(serverUrl, 'serverUrl');
-    if (resourceMetadataUrl) validateUrl(resourceMetadataUrl, 'resourceMetadataUrl');
+    await assertResolvesPublic(serverUrl, 'serverUrl');
+    if (resourceMetadataUrl) await assertResolvesPublic(resourceMetadataUrl, 'resourceMetadataUrl');
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 400 });
+    return NextResponse.json({ error: sanitizeErrorMessage(err) }, { status: 400 });
   }
 
   try {
+    // Every metadata request (including the authorization server URL the
+    // resource metadata points to) goes through safeFetch: DNS-checked, no
+    // automatic redirects to private addresses.
     const info = await discoverOAuthServerInfo(serverUrl, {
       resourceMetadataUrl: resourceMetadataUrl ? new URL(resourceMetadataUrl) : undefined,
+      fetchFn: safeFetchFn({ fieldName: 'OAuth metadata URL' }),
     });
 
     const metadata = info.authorizationServerMetadata;

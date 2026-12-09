@@ -23,7 +23,8 @@ import {
   resolveStepArgs,
   deepClone,
 } from './output-resolver.js';
-import { hasCreatedRecordId, isDestructiveOperation } from './id-registry.js';
+import { hasCreatedRecordId } from './id-registry.js';
+import { guardStepInputs } from './mutation-guard.js';
 
 /** Delay between steps to avoid rate limiting (ms) */
 const STEP_DELAY_MS = 500;
@@ -72,6 +73,14 @@ export async function executeWorkflow(
   } finally {
     // Always run cleanup steps
     for (const cleanupStep of workflow.cleanupSteps) {
+      // The main steps may already have deleted the record with this tool.
+      const alreadyDone = stepTraces.some(
+        (t) => t.stepDef.toolName === cleanupStep.toolName && !t.skipped && !t.isError,
+      );
+      if (alreadyDone) {
+        cleanupTraces.push(buildSkippedTrace(cleanupStep, 'Cleanup skipped: record already deleted by the workflow'));
+        continue;
+      }
       const trace = await executeCleanupStep(cleanupStep, ctx, outputStore);
       cleanupTraces.push(trace);
     }
@@ -98,17 +107,19 @@ async function executeStep(
 ): Promise<WorkflowStepTrace> {
   const stepLabel = `Step ${displayIndex + 1}/${step.operation}: ${step.toolName}`;
 
-  // Deletes only target the record this run created (never a fetched, real one).
-  if (isDestructiveOperation(step.operation) && !hasCreatedRecordId(outputStore)) {
-    const reason = 'Skipped: this run did not create a record to delete';
-    assert.warn(false, `${stepLabel} — skipped`, reason);
-    return buildSkippedTrace(step, reason);
+  // Mutating steps (update, tag, other, delete, ...) only act on the record
+  // this run created — never a fetched, pre-existing one. Pre-skipped steps
+  // (e.g. non-CRUD tools) also stop here.
+  const guard = guardStepInputs(step, outputStore);
+  if (guard.skipReason) {
+    assert.warn(false, `${stepLabel} — skipped`, guard.skipReason);
+    return buildSkippedTrace(step, guard.skipReason);
   }
 
   // Resolve args from output store
   const { resolved, unresolved } = resolveStepArgs(
     step.argsTemplate,
-    step.inputMappings,
+    guard.mappings,
     outputStore,
   );
 
@@ -174,7 +185,8 @@ async function executeStep(
     }
 
     // For read steps, verify we got data
-    if (step.operation === 'read') {
+    // (only when this step maps readData: read-only non-CRUD steps don't)
+    if (step.operation === 'read' && step.outputMappings.some((m) => m.name === 'readData')) {
       const hasData = outputStore.has('readData');
       assert.ok(hasData, `${stepLabel} — retrieved record data`);
     }
@@ -202,14 +214,18 @@ async function executeCleanupStep(
 ): Promise<WorkflowStepTrace> {
   // Only clean up a record this run created. Without a created ID the
   // mappings would fall back to IDs fetched from existing (real) records.
-  if (!outputStore.has('createdRecordId')) {
+  if (!hasCreatedRecordId(outputStore)) {
     return buildSkippedTrace(step, 'Cleanup skipped: this run did not create a record');
+  }
+  const guard = guardStepInputs(step, outputStore);
+  if (guard.skipReason) {
+    return buildSkippedTrace(step, `Cleanup ${guard.skipReason.charAt(0).toLowerCase()}${guard.skipReason.slice(1)}`);
   }
 
   // Resolve args from output store
   const { resolved, unresolved } = resolveStepArgs(
     step.argsTemplate,
-    step.inputMappings,
+    guard.mappings,
     outputStore,
   );
 
