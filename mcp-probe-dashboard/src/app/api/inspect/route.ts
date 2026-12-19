@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { inspectServer } from '@/lib/probe-client';
-import { validateServerConfig, mutationLimiter, RateLimitError, ValidationError, sanitizeErrorMessage } from '@/lib/security';
+import { validateServerConfigResolved, mutationLimiter, RateLimitError, ValidationError, sanitizeErrorMessage } from '@/lib/security';
 
 export async function POST(req: Request) {
   try {
@@ -16,7 +16,7 @@ export async function POST(req: Request) {
 
   // Validate server config
   try {
-    validateServerConfig(body);
+    await validateServerConfigResolved(body);
   } catch (err) {
     if (err instanceof ValidationError) {
       return NextResponse.json({ error: err.message }, { status: 400 });

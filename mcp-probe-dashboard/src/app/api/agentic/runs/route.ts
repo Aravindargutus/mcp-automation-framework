@@ -3,7 +3,14 @@ import { startAgenticRun } from '@/lib/agentic-client';
 import { listAgenticRuns } from '@/lib/agentic-store';
 import { getServer } from '@/lib/server-store';
 import { getLLMConfig } from '@/lib/llm-store';
-import { validateServerConfig, mutationLimiter, RateLimitError, ValidationError } from '@/lib/security';
+import {
+  validateServerConfigResolved,
+  assertResolvesPublic,
+  isLocalOllamaUrl,
+  mutationLimiter,
+  RateLimitError,
+  ValidationError,
+} from '@/lib/security';
 
 export async function GET() {
   const runs = listAgenticRuns().map((r) => ({
@@ -51,7 +58,7 @@ export async function POST(req: Request) {
 
   // Validate the stored config: it may predate the current validation rules.
   try {
-    validateServerConfig(serverConfig);
+    await validateServerConfigResolved(serverConfig);
   } catch (err) {
     if (err instanceof ValidationError) {
       return NextResponse.json({ error: err.message }, { status: 400 });
@@ -62,6 +69,19 @@ export async function POST(req: Request) {
   // Always use the saved LLM config. A per-request override would let a
   // caller point the server at any URL, bypassing the checks on saved config.
   const llmConfig = getLLMConfig();
+  if (llmConfig?.enabled) {
+    // The saved baseUrl may predate the current rules, or its DNS may have changed.
+    try {
+      await assertResolvesPublic(llmConfig.baseUrl, 'llmConfig.baseUrl', {
+        allowLocalhost: isLocalOllamaUrl(llmConfig.baseUrl),
+      });
+    } catch (err) {
+      if (err instanceof ValidationError) {
+        return NextResponse.json({ error: err.message }, { status: 400 });
+      }
+      return NextResponse.json({ error: 'Invalid LLM configuration' }, { status: 400 });
+    }
+  }
 
   const runId = await startAgenticRun({
     serverConfig,

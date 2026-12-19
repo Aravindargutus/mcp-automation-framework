@@ -9,6 +9,7 @@
 import type { DiscoveredServer, DiscoveredTool } from '../../client/mcp-client.js';
 import { AssertHelper, type TestCase, type TestRunContext } from '../types.js';
 import { generateValidValue } from '../schema/fuzzer.js';
+import { failOnTransportError } from '../error-handling/transport-failure.js';
 
 /**
  * Keywords that suggest a tool performs write operations.
@@ -28,18 +29,40 @@ const READ_INDICATORS = [
 /**
  * Infer expected behavior from tool name and description.
  */
+/**
+ * Split text into lowercase words, breaking camelCase and separators:
+ * "getUserInput" -> get, user, input; "list_datasets" -> list, datasets.
+ */
+export function splitWords(text: string): string[] {
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/** Whole-word match, allowing simple inflections ("creates", "deleted", "updating"). */
+function hasWord(words: Set<string>, verb: string): boolean {
+  if (words.has(verb)) return true;
+  const stem = verb.endsWith('e') ? verb.slice(0, -1) : verb;
+  return [`${verb}s`, `${verb}es`, `${verb}d`, `${verb}ed`, `${stem}ed`, `${stem}ing`, `${verb}ing`, `${verb}${verb.slice(-1)}ing`, `${verb}${verb.slice(-1)}ed`]
+    .some((form) => words.has(form));
+}
+
 function inferToolBehavior(tool: DiscoveredTool): {
   likelyReadOnly: boolean;
   likelyDestructive: boolean;
   confidence: 'high' | 'medium' | 'low';
 } {
-  const text = `${tool.name} ${tool.description ?? ''}`.toLowerCase();
+  // Whole words only: "input" is not "put", "dataset" is not "set", "address" is not "add".
+  const words = new Set([...splitWords(tool.name), ...splitWords(tool.description ?? '')]);
 
-  const writeScore = WRITE_INDICATORS.filter((w) => text.includes(w)).length;
-  const readScore = READ_INDICATORS.filter((r) => text.includes(r)).length;
+  const writeScore = WRITE_INDICATORS.filter((w) => hasWord(words, w)).length;
+  const readScore = READ_INDICATORS.filter((r) => hasWord(words, r)).length;
 
   const destructiveWords = ['delete', 'remove', 'drop', 'destroy', 'purge', 'wipe', 'erase'];
-  const likelyDestructive = destructiveWords.some((w) => text.includes(w));
+  const likelyDestructive = destructiveWords.some((w) => hasWord(words, w));
 
   if (writeScore === 0 && readScore > 0) {
     return { likelyReadOnly: true, likelyDestructive: false, confidence: 'high' };
@@ -143,6 +166,13 @@ export function generateToolPoisoningTests(discovered: DiscoveredServer): TestCa
         try {
           const trace1 = await ctx.client.callTool(tool.name, args);
           const trace2 = await ctx.client.callTool(tool.name, args);
+
+          // Two identical timeouts are not "consistent results".
+          const failed1 = failOnTransportError(assert, trace1, `Call 1 to "${tool.name}" answered`, `First call to ${tool.name}`);
+          const failed2 = failOnTransportError(assert, trace2, `Call 2 to "${tool.name}" answered`, `Second call to ${tool.name}`);
+          if (failed1 || failed2) {
+            return { assertions: assert.assertions, metadata: { tool: tool.name, transportError: trace1.transportError ?? trace2.transportError } };
+          }
 
           const response1 = JSON.stringify(trace1.response);
           const response2 = JSON.stringify(trace2.response);

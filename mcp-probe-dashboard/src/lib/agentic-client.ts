@@ -9,8 +9,9 @@ import {
   completeAgenticRun,
   failAgenticRun,
 } from './agentic-store';
-import { getOAuthTokens } from './server-store';
+import { getOAuthTokensForServer } from './server-store';
 import type { ServerConfig } from './probe-client';
+import { installProbeFetch } from './probe-fetch';
 
 function emit(runId: string, type: AgenticEvent['type'], data: unknown) {
   agenticEventBus.emit(runId, { type, timestamp: Date.now(), data });
@@ -39,12 +40,14 @@ export async function startAgenticRun(params: StartAgenticParams): Promise<strin
   const runId = randomUUID();
   createAgenticRun(runId, params.serverConfig.name);
 
-  const { runAgentic } = await import('mcp-probe');
+  const probe = await import('mcp-probe');
+  installProbeFetch(probe);
+  const { runAgentic } = probe;
 
   // For OAuth servers, inject the stored token as bearer auth
   let auth = params.serverConfig.auth as any;
   if (params.serverConfig.auth?.type === 'oauth') {
-    const tokens = getOAuthTokens(params.serverConfig.name);
+    const tokens = getOAuthTokensForServer(params.serverConfig);
     if (tokens?.accessToken) {
       auth = { type: 'bearer', token: tokens.accessToken };
     }

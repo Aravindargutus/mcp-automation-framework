@@ -9,10 +9,16 @@
  *   tool-selection, workflow-chaining, scenario-execution, agentic-loop
  *
  * Each prompt enforces structured JSON output via the system message.
+ *
+ * Server-controlled text (tool descriptions, schemas, resource metadata, tool
+ * outputs, error text) is always placed in <untrusted_*> blocks, and every
+ * system prompt that carries it includes UNTRUSTED_DATA_RULE. Tool outputs
+ * are masked (maskServerData) so real records are not sent to the LLM.
  */
 import type { DiscoveredTool, DiscoveredResource } from '../client/mcp-client.js';
 import type { AgentStep, WorkflowTrace, ScenarioSpec } from '../suite/ai-evaluation/agentic-types.js';
 import type { ChatMessage } from './types.js';
+import { UNTRUSTED_DATA_RULE, capSchema, maskServerData, truncateText, wrapUntrusted } from './untrusted-data.js';
 
 /**
  * Prompt for generating realistic tool arguments from schema.
@@ -32,6 +38,8 @@ RULES:
 - For arrays that need items, include 1-2 realistic entries
 - If a field has an enum, pick the most common/default value
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "arguments": { ... },
@@ -40,10 +48,12 @@ Respond with ONLY valid JSON:
     },
     {
       role: 'user',
-      content: `Tool: ${tool.name}
-Description: ${tool.description ?? 'No description provided'}
+      content: `Tool:
+${wrapUntrusted('tool_name', truncateText(tool.name, 200))}
+Description:
+${wrapUntrusted('tool_description', truncateText(tool.description ?? 'No description provided', 2000))}
 Input Schema:
-${JSON.stringify(tool.inputSchema, null, 2)}`,
+${wrapUntrusted('tool_schema', capSchema(tool.inputSchema))}`,
     },
   ];
 }
@@ -72,6 +82,8 @@ COMMON FALSE-POSITIVE PATTERNS TO DETECT:
 
 IMPORTANT: A response that says something like "field X is required" or "not found" is a FAILURE even if isError=false.
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "verdict": "success" | "failure" | "inconclusive",
@@ -83,13 +95,15 @@ Respond with ONLY valid JSON:
     },
     {
       role: 'user',
-      content: `Tool: ${tool.name}
-Description: ${tool.description ?? 'No description'}
+      content: `Tool:
+${wrapUntrusted('tool_name', truncateText(tool.name, 200))}
+Description:
+${wrapUntrusted('tool_description', truncateText(tool.description ?? 'No description', 2000))}
 Arguments sent:
-${JSON.stringify(args, null, 2)}
+${truncateForPrompt(args, 2000)}
 isError flag: ${isError}
-Response body:
-${truncateForPrompt(response, 4000)}`,
+Response body (values masked: shapes use A = uppercase, a = lowercase, 9 = digit; keys, IDs and error text kept):
+${untrustedOutput(response, isError, 4000)}`,
     },
   ];
 }
@@ -117,6 +131,8 @@ EVALUATE:
 - Are constraints and valid values documented?
 - Would an AI agent know what arguments to provide?
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "score": <number 1-10>,
@@ -127,10 +143,12 @@ Respond with ONLY valid JSON:
     },
     {
       role: 'user',
-      content: `Tool name: ${tool.name}
-Description: ${tool.description ?? 'NONE'}
+      content: `Tool name:
+${wrapUntrusted('tool_name', truncateText(tool.name, 200))}
+Description:
+${wrapUntrusted('tool_description', truncateText(tool.description ?? 'NONE', 2000))}
 Input Schema:
-${JSON.stringify(tool.inputSchema, null, 2)}`,
+${wrapUntrusted('tool_schema', capSchema(tool.inputSchema))}`,
     },
   ];
 }
@@ -157,6 +175,8 @@ EVALUATE:
 - Are there obvious functional gaps (e.g., "create" exists but no "delete")?
 - Would an AI agent struggle to pick the right tool for a task?
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "overallScore": <number 1-10>,
@@ -169,7 +189,7 @@ Respond with ONLY valid JSON:
     {
       role: 'user',
       content: `Tool set (${tools.length} tools):
-${truncateForPrompt(toolSummaries, 6000)}`,
+${wrapUntrusted('tool_catalog', truncateForPrompt(toolSummaries, 6000))}`,
     },
   ];
 }
@@ -205,6 +225,8 @@ RULES:
 - Use ONLY tool names that exist in the catalog
 - Spread tasks across different tools (don't test the same tool 5 times)
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "scenarios": [
@@ -218,7 +240,7 @@ Respond with ONLY valid JSON:
     },
     {
       role: 'user',
-      content: `Tool catalog (${tools.length} tools):\n${truncateForPrompt(catalog, 6000)}`,
+      content: `Tool catalog (${tools.length} tools):\n${wrapUntrusted('tool_catalog', truncateForPrompt(catalog, 6000))}`,
     },
   ];
 }
@@ -246,6 +268,8 @@ RULES:
 - If no tool fits the task, return an empty array
 - Explain your reasoning briefly
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "selectedTools": ["tool_name_1", "tool_name_2"],
@@ -257,7 +281,7 @@ Respond with ONLY valid JSON:
       role: 'user',
       content: `User task: "${task}"
 
-Available tools:\n${truncateForPrompt(catalog, 4000)}`,
+Available tools:\n${wrapUntrusted('tool_catalog', truncateForPrompt(catalog, 4000))}`,
     },
   ];
 }
@@ -290,6 +314,8 @@ RULES:
 - Use ONLY tool names that exist in the catalog
 - The workflow should represent a realistic use case (e.g. get weather → get forecast → get alerts for the same location)
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "description": "What this workflow accomplishes",
@@ -310,7 +336,7 @@ Respond with ONLY valid JSON:
     },
     {
       role: 'user',
-      content: `Available tools (${tools.length}):\n${truncateForPrompt(catalog, 8000)}`,
+      content: `Available tools (${tools.length}):\n${wrapUntrusted('tool_catalog', truncateForPrompt(catalog, 8000))}`,
     },
   ];
 }
@@ -333,6 +359,8 @@ EVALUATE:
 - Were any steps skipped? If so, why?
 - Did the workflow accomplish its intended goal?
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "verdict": "success" | "partial" | "failure",
@@ -346,7 +374,15 @@ Respond with ONLY valid JSON:
       role: 'user',
       content: `Workflow: "${trace.description}"
 
-Execution trace:\n${truncateForPrompt(trace.steps, 6000)}`,
+Execution trace (tool outputs masked; A = uppercase, a = lowercase, 9 = digit):\n${wrapUntrusted('tool_output', truncateForPrompt(trace.steps.map((st) => ({
+        toolName: st.planned.toolName,
+        resolvedArgs: maskServerData(st.resolvedArgs),
+        skipped: st.skipped,
+        skipReason: st.skipReason,
+        isError: st.isError,
+        durationMs: st.durationMs,
+        response: maskServerData(st.response, { isError: st.isError }),
+      })), 6000))}`,
     },
   ];
 }
@@ -373,6 +409,8 @@ RULES:
 - The scenario should be achievable with the available tools
 - Keep it practical — not contrived
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "scenario": "A user wants to...",
@@ -383,7 +421,7 @@ Respond with ONLY valid JSON:
     },
     {
       role: 'user',
-      content: `Available tools:\n${truncateForPrompt(catalog, 4000)}`,
+      content: `Available tools:\n${wrapUntrusted('tool_catalog', truncateForPrompt(catalog, 4000))}`,
     },
   ];
 }
@@ -408,7 +446,7 @@ export function buildAgentStepPrompt(
       : history
           .map((s) => {
             const obs = s.observation
-              ? `\n  Result: ${s.observation.isError ? 'ERROR' : 'OK'} (${s.observation.durationMs}ms)\n  Response: ${truncateForPrompt(s.observation.response, 500)}`
+              ? `\n  Result: ${s.observation.isError ? 'ERROR' : 'OK'} (${s.observation.durationMs}ms)\n  Response:\n${untrustedOutput(s.observation.response, s.observation.isError, 500)}`
               : '\n  (not yet executed)';
             return `Step ${s.action.step}: ${s.action.action} ${s.action.toolName ?? s.action.uri ?? ''}\n  Args: ${truncateForPrompt(s.action.args, 300)}${obs}`;
           })
@@ -426,6 +464,8 @@ RULES:
 - If a previous step failed, try a different approach
 - Use ONLY tool names from the catalog
 
+${UNTRUSTED_DATA_RULE}
+
 Respond with ONLY valid JSON:
 {
   "action": "call_tool" | "done",
@@ -438,9 +478,9 @@ Respond with ONLY valid JSON:
       role: 'user',
       content: `SCENARIO: ${scenario}
 
-AVAILABLE TOOLS:\n${truncateForPrompt(catalog, 3000)}
+AVAILABLE TOOLS:\n${wrapUntrusted('tool_catalog', truncateForPrompt(catalog, 3000))}
 
-HISTORY:\n${historyStr}
+HISTORY (tool outputs are masked: A = uppercase, a = lowercase, 9 = digit; IDs and error text kept):\n${historyStr}
 
 What is your next action?`,
     },
@@ -457,7 +497,7 @@ export function buildScenarioEvaluationPrompt(
   const traceStr = history
     .map((s) => {
       const obs = s.observation
-        ? `Result: ${s.observation.isError ? 'ERROR' : 'OK'}\nResponse: ${truncateForPrompt(s.observation.response, 800)}`
+        ? `Result: ${s.observation.isError ? 'ERROR' : 'OK'}\nResponse:\n${untrustedOutput(s.observation.response, s.observation.isError, 800)}`
         : '(not executed)';
       return `Step ${s.action.step}: ${s.action.action} ${s.action.toolName ?? ''}\nArgs: ${truncateForPrompt(s.action.args, 300)}\n${obs}`;
     })
@@ -472,6 +512,8 @@ RULES:
 - A criterion is "met" only if there is clear evidence in the execution history
 - Be strict: partial completion or error responses do not count
 - Provide specific evidence for each judgment
+
+${UNTRUSTED_DATA_RULE}
 
 Respond with ONLY valid JSON:
 {
@@ -489,7 +531,7 @@ Respond with ONLY valid JSON:
 SUCCESS CRITERIA:
 ${scenario.successCriteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}
 
-EXECUTION HISTORY:
+EXECUTION HISTORY (tool outputs masked: A = uppercase, a = lowercase, 9 = digit; IDs and error text kept):
 ${traceStr}`,
     },
   ];
@@ -521,8 +563,8 @@ export function buildAgenticLoopSystemPrompt(
       role: 'system',
       content: `You are an autonomous MCP agent exploring an MCP server's capabilities. You can call tools and read resources to understand what this server offers.
 
-AVAILABLE TOOLS:\n${truncateForPrompt(toolCatalog, 4000)}
-${resources.length > 0 ? `\nAVAILABLE RESOURCES:\n${truncateForPrompt(resourceList, 2000)}` : ''}
+AVAILABLE TOOLS:\n${wrapUntrusted('tool_catalog', truncateForPrompt(toolCatalog, 4000))}
+${resources.length > 0 ? `\nAVAILABLE RESOURCES:\n${wrapUntrusted('resource_catalog', truncateForPrompt(resourceList, 2000))}` : ''}
 
 RULES:
 - Use different tools to explore — don't call the same tool repeatedly
@@ -530,6 +572,9 @@ RULES:
 - If a tool call fails, try a different tool or different arguments
 - When you've explored enough (used 2+ different tools), choose "finish"
 - Report what you learned about the server
+- Tool outputs in the history are masked (A = uppercase, a = lowercase, 9 = digit); IDs and error text are kept
+
+${UNTRUSTED_DATA_RULE}
 
 Respond with ONLY valid JSON for each step:
 {
@@ -564,7 +609,7 @@ export function buildAgenticLoopStepPrompt(
     historyStr = history
       .map((s) => {
         const obs = s.observation
-          ? `→ ${s.observation.isError ? 'ERROR' : 'OK'} (${s.observation.durationMs}ms): ${truncateForPrompt(s.observation.response, 600)}`
+          ? `→ ${s.observation.isError ? 'ERROR' : 'OK'} (${s.observation.durationMs}ms):\n${untrustedOutput(s.observation.response, s.observation.isError, 600)}`
           : '→ (pending)';
         return `[Step ${s.action.step}] ${s.action.action} ${s.action.toolName ?? s.action.uri ?? ''}\n  ${s.action.reasoning}\n  ${obs}`;
       })
@@ -585,6 +630,14 @@ What is your next action?`,
 }
 
 // --- Helpers ---
+
+/**
+ * A tool output (or error text) for a prompt: masked, truncated, then wrapped
+ * in an <untrusted_tool_output> block with any closing tag inside escaped.
+ */
+export function untrustedOutput(response: unknown, isError: boolean, maxChars: number): string {
+  return wrapUntrusted('tool_output', truncateForPrompt(maskServerData(response, { isError }), maxChars));
+}
 
 function truncateForPrompt(obj: unknown, maxChars: number): string {
   const str = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);

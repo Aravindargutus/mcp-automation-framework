@@ -10,6 +10,25 @@ import { LLMClient } from './client.js';
 import type { LLMJudgeConfig } from '../config/schema.js';
 import type { LLMIntentAnalyzer } from '../agentic/piv-loop.js';
 import type { ChatMessage } from './types.js';
+import {
+  UNTRUSTED_DATA_RULE,
+  buildSafeOutputContext,
+  capSchema,
+  maskArgsForLLM,
+  maskServerData,
+  truncateText,
+  wrapUntrusted,
+} from './untrusted-data.js';
+
+/** Caps for the parts of a prompt that are not the output store (which has its own cap). */
+const MAX_ARGS_CHARS = 4000;
+const MAX_ERROR_CHARS = 1500;
+const MAX_DESCRIPTION_CHARS = 2000;
+const MAX_NAME_CHARS = 200;
+
+function capJSON(value: unknown, max: number): string {
+  return truncateText(JSON.stringify(value, null, 2) ?? 'null', max);
+}
 
 const PLAN_ARGS_SYSTEM_PROMPT = `You are an API testing agent generating the REQUEST BODY for MCP tool calls.
 Your goal is to produce a realistic "body" argument object that will make this API call succeed.
@@ -27,27 +46,23 @@ CRITICAL RULES:
 5. For email fields: use "mcpprobe_test@example.com"
 6. For enum fields: pick the first valid value.
 7. For date-time fields: use "2025-01-15T10:00:00+00:00"
-8. For ID fields in body: use the provided real IDs from availableOutputs when possible.
-   Match by resource type (e.g., profile_id → fetched_profile_id, tag_id → fetched_tag_id).
-   If no matching ID is available, use "test-id-placeholder".
+8. For ID fields in body: only "createdRecordId" has a value you may use (it is the record this
+   run created). Other ID keys are listed by name only; their values are withheld on purpose and
+   are filled in by the workflow engine. If no usable ID is available, use "test-id-placeholder".
 9. For COQL/SQL query fields: generate a valid query like "SELECT id, Full_Name FROM {entity} LIMIT 5"
 10. For module/entity fields in body: use the provided entity name.
 11. NEVER override fields already set in existingArgs — those come from inputMappings and are authoritative.
 12. For search word/criteria fields: use "MCPProbeTest" as the search term.
 13. Respect maxLength constraints on string fields (e.g., tag names ≤ 25 chars).
 14. For phone fields: use "+1-555-0100"
-15. SAMPLE DATA REFERENCE: If availableOutputs contains "__sampleData__", it is a REAL record
-    fetched from this API's list/read endpoint. This is your PRIMARY reference for field formats:
-    - Study the exact format, casing, and character patterns of each field value
-    - Generate test values that MATCH the same format but with slightly different content
-    - For name/label/title fields: use a similar pattern, e.g., if sample has "My Portal",
-      use "MCPProbeTest Portal" (preserve casing style and allowed characters)
-    - For enum-like string fields with specific values: use the EXACT same value from the sample
-      (it may be the only valid value the API accepts)
-    - For numeric fields: use a value similar in range to the sample
-    - For fields with specific patterns (URLs, codes, formats): match the exact pattern
-    - NEVER copy ID fields from the sample — those reference existing records
-    - This is CRITICAL for APIs with undocumented validation patterns not exposed in the schema
+15. SAMPLE DATA REFERENCE: If the workflow context lists "__sampleData__", it is a FORMAT SUMMARY
+    of a real record from this API (values are masked). Each field shows its type, length and a
+    shape where A = uppercase letter, a = lowercase letter, 9 = digit, punctuation kept
+    (e.g. string(7) "Aa Aaaa" or "email-like"). Use it as your reference for field formats:
+    - Generate test values that MATCH the shape (casing, separators, length range)
+    - For name/label/title fields: follow the shape with "MCPProbeTest"-style content
+    - For numeric fields: use a value with a similar number of digits
+16. ${UNTRUSTED_DATA_RULE}
 
 Respond ONLY with JSON: { "plannedArgs": { "body": {...} }, "confidence": 0.0-1.0, "reasoning": "brief explanation" }`;
 
@@ -68,12 +83,14 @@ export class LLMIntentAnalyzerImpl implements LLMIntentAnalyzer {
     availableOutputs: Record<string, unknown>,
     existingArgs: Record<string, unknown>,
   ): Promise<{ plannedArgs: Record<string, unknown>; confidence: number; reasoning: string }> {
+    // Only ID names (values just for IDs this run created) and masked record
+    // formats leave this process — never real records read from the server.
     const outputContext = Object.keys(availableOutputs).length > 0
-      ? `\n\nAvailable IDs from previous workflow steps (use these for ID fields):\n${JSON.stringify(availableOutputs, null, 2)}`
+      ? `\n\nWorkflow context from previous steps (IDs and field formats):\n${wrapUntrusted('workflow_context', buildSafeOutputContext(availableOutputs))}`
       : '\n\nNo IDs available from previous steps yet.';
 
     const existingContext = Object.keys(existingArgs).length > 0
-      ? `\n\nAlready-resolved args (from inputMappings — DO NOT override these):\n${JSON.stringify(existingArgs, null, 2)}`
+      ? `\n\nAlready-resolved args (from inputMappings — DO NOT override these; withheld ID values are set by the workflow engine):\n${wrapUntrusted('resolved_args', capJSON(maskArgsForLLM(existingArgs, availableOutputs), MAX_ARGS_CHARS))}`
       : '';
 
     const messages: ChatMessage[] = [
@@ -83,7 +100,7 @@ export class LLMIntentAnalyzerImpl implements LLMIntentAnalyzer {
       },
       {
         role: 'user',
-        content: `Tool: ${toolName}\nTool Description: ${toolDescription || 'No description provided'}\nOperation: ${operation}\nEntity/Module: ${entity}\nStep Context: ${stepDescription}\nSchema:\n${JSON.stringify(schema, null, 2)}${outputContext}${existingContext}`,
+        content: `Tool:\n${wrapUntrusted('tool_name', truncateText(toolName, MAX_NAME_CHARS))}\nTool Description:\n${wrapUntrusted('tool_description', truncateText(toolDescription || 'No description provided', MAX_DESCRIPTION_CHARS))}\nOperation: ${operation}\nEntity/Module:\n${wrapUntrusted('entity', truncateText(entity, MAX_NAME_CHARS))}\nStep Context:\n${wrapUntrusted('step_description', truncateText(stepDescription, MAX_DESCRIPTION_CHARS))}\nSchema:\n${wrapUntrusted('tool_schema', capSchema(schema))}${outputContext}${existingContext}`,
       },
     ];
 
@@ -123,12 +140,13 @@ CRITICAL RULES:
 - For ID fields that reference other records, use placeholder "test-id-placeholder"
 - For date-time fields, use a recent ISO timestamp
 - For email fields, use "test@mcpprobe.dev"
+- ${UNTRUSTED_DATA_RULE}
 
 Respond ONLY with JSON: { "suggestedArgs": {...}, "confidence": 0.0-1.0, "reasoning": "brief explanation" }`,
       },
       {
         role: 'user',
-        content: `Tool: ${toolName}\nOperation: ${operation}\nEntity: ${entity}\nDescription: ${description || 'No description'}\nSchema:\n${JSON.stringify(schema, null, 2)}`,
+        content: `Tool:\n${wrapUntrusted('tool_name', truncateText(toolName, MAX_NAME_CHARS))}\nOperation: ${operation}\nEntity:\n${wrapUntrusted('entity', truncateText(entity, MAX_NAME_CHARS))}\nDescription:\n${wrapUntrusted('tool_description', truncateText(description || 'No description', MAX_DESCRIPTION_CHARS))}\nSchema:\n${wrapUntrusted('tool_schema', capSchema(schema))}`,
       },
     ];
 
@@ -150,8 +168,13 @@ Respond ONLY with JSON: { "suggestedArgs": {...}, "confidence": 0.0-1.0, "reason
   ): Promise<{ diagnosis: string; suggestedFix?: Record<string, unknown>; shouldRetry: boolean }> {
     // Build output context for the LLM — show available IDs from previous steps
     const outputContext = availableOutputs && Object.keys(availableOutputs).length > 0
-      ? `\n\nAvailable IDs from previous workflow steps (use these to fix wrong ID values):\n${JSON.stringify(availableOutputs, null, 2)}`
+      ? `\n\nWorkflow context from previous steps (IDs and field formats):\n${wrapUntrusted('workflow_context', buildSafeOutputContext(availableOutputs))}`
       : '';
+    // The server's error text may stay (truncated); record values inside it are masked.
+    const errorText = truncateText(
+      JSON.stringify(maskServerData(errorResponse, { isError: true, maxErrorChars: 500 })) ?? 'null',
+      MAX_ERROR_CHARS,
+    );
 
     const messages: ChatMessage[] = [
       {
@@ -163,18 +186,18 @@ Rules:
 - If the error is a validation issue with fixable args, provide suggestedFix with corrected top-level args
 - Only suggest fixing required fields — never add optional fields
 - suggestedFix should be a partial object that can be merged into the original args
-- IMPORTANT: If the error mentions an invalid ID, check the available IDs from previous steps.
-  Match the parameter name to the most appropriate ID (e.g., tag_id → fetched_tag_id,
-  record_id → createdRecordId, layout_id → fetched_layout_id)
-- PATTERN_NOT_MATCHED / FIELDS_VALIDATION_ERROR: If availableOutputs contains "__sampleData__",
-  study the real record's field formats and generate values matching those exact patterns.
-  The sample data shows what the API actually accepts.
+- Never change ID fields, path_variables, query_params or headers — they are set by the workflow
+  engine and any change to them is discarded. Fix other fields only.
+- PATTERN_NOT_MATCHED / FIELDS_VALIDATION_ERROR: If the workflow context lists "__sampleData__",
+  it is a masked format summary of a real record (A = uppercase, a = lowercase, 9 = digit).
+  Generate values matching those shapes.
+- ${UNTRUSTED_DATA_RULE}
 
 Respond ONLY with JSON: { "diagnosis": "brief explanation", "suggestedFix": {...} or null, "shouldRetry": true/false }`,
       },
       {
         role: 'user',
-        content: `Tool: ${toolName}\nArgs sent:\n${JSON.stringify(args, null, 2)}\nError response:\n${JSON.stringify(errorResponse)}\nTool schema:\n${JSON.stringify(schema, null, 2)}${outputContext}`,
+        content: `Tool:\n${wrapUntrusted('tool_name', truncateText(toolName, MAX_NAME_CHARS))}\nArgs sent (withheld ID values are set by the workflow engine):\n${wrapUntrusted('args_sent', capJSON(maskArgsForLLM(args, availableOutputs), MAX_ARGS_CHARS))}\nError response:\n${wrapUntrusted('error_text', errorText)}\nTool schema:\n${wrapUntrusted('tool_schema', capSchema(schema))}${outputContext}`,
       },
     ];
 

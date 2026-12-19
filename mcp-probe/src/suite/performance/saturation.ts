@@ -50,6 +50,8 @@ export function generateSaturationTests(
       const points: SaturationPoint[] = [];
       let baselineLatency = 0;
       let degradationPoint = -1;
+      // Concurrency level at which the ramp stopped because most calls failed.
+      let errorAbortAt = -1;
 
       for (const concurrency of levels) {
         const durations: number[] = [];
@@ -58,7 +60,9 @@ export function generateSaturationTests(
         const promises = Array.from({ length: concurrency }, async () => {
           try {
             const trace = await ctx.client.callTool(tool.name, args);
-            durations.push(trace.durationMs);
+            // A timeout or dropped connection is an error, not a latency sample.
+            if (trace.transportError) errors++;
+            else durations.push(trace.durationMs);
           } catch {
             errors++;
           }
@@ -84,7 +88,10 @@ export function generateSaturationTests(
         }
 
         // Stop if error rate is too high
-        if (errors > concurrency * 0.5) break;
+        if (errors > concurrency * 0.5) {
+          errorAbortAt = concurrency;
+          break;
+        }
       }
 
       if (baselineLatency === 0) {
@@ -93,7 +100,14 @@ export function generateSaturationTests(
         return { assertions: assert.assertions };
       }
 
-      if (degradationPoint === -1) {
+      if (errorAbortAt !== -1) {
+        // Failed calls contribute no latency samples, so a level where most
+        // calls fail cannot be read as "no degradation".
+        const failed = points.find((p) => p.concurrency === errorAbortAt);
+        assert.ok(false, 'Saturation error rate',
+          `${failed?.errorCount ?? 0}/${errorAbortAt} calls failed at ${errorAbortAt} concurrent calls ` +
+          `(baseline: ${baselineLatency}ms); ramp stopped`);
+      } else if (degradationPoint === -1) {
         assert.ok(true, 'Saturation resistance',
           `No degradation detected up to ${levels[levels.length - 1]} concurrent calls ` +
           `(baseline: ${baselineLatency}ms)`);
@@ -115,6 +129,7 @@ export function generateSaturationTests(
           tool: tool.name,
           baselineLatencyMs: baselineLatency,
           degradationPoint,
+          errorAbortAt,
           maxConcurrentTested: levels[levels.length - 1],
           points,
         },

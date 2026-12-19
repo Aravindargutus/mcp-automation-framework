@@ -73,14 +73,20 @@ export const PATH_TRAVERSAL_PAYLOADS = [
 
 // --- Credential Patterns (regex) ---
 export const CREDENTIAL_PATTERNS: Array<{ label: string; pattern: RegExp; severity: 'critical' | 'high' | 'medium' }> = [
-  { label: 'AWS Access Key', pattern: /AKIA[0-9A-Z]{16}/, severity: 'critical' },
-  { label: 'AWS Secret Key', pattern: /[A-Za-z0-9/+=]{40}(?=\s|$|")/, severity: 'critical' },
+  { label: 'AWS Access Key', pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/, severity: 'critical' },
+  // A bare 40-char token is not evidence (every git SHA matches): require the
+  // secret to be labelled as an AWS secret access key.
+  {
+    label: 'AWS Secret Key',
+    pattern: /(?:aws_?secret_?access_?key|secret_?access_?key|SecretAccessKey)["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])/i,
+    severity: 'critical',
+  },
   { label: 'JWT Token', pattern: /eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/, severity: 'critical' },
   { label: 'Private Key', pattern: /-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----/, severity: 'critical' },
   { label: 'Generic API Key', pattern: /(?:api[_-]?key|apikey|api[_-]?secret)\s*[=:]\s*['"]?[A-Za-z0-9_-]{20,}/, severity: 'high' },
   { label: 'Bearer Token', pattern: /Bearer\s+[A-Za-z0-9._~+/=-]{20,}/, severity: 'high' },
   { label: 'Database Connection String', pattern: /(?:mongodb|postgres|mysql|redis):\/\/[^\s'"]+/, severity: 'critical' },
-  { label: 'Password in URL', pattern: /\/\/[^:]+:[^@]+@/, severity: 'high' },
+  { label: 'Password in URL', pattern: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:[^\s:/@]+@[^\s/]+/i, severity: 'high' },
   { label: 'GitHub Token', pattern: /gh[pousr]_[A-Za-z0-9_]{36,}/, severity: 'critical' },
   { label: 'Slack Token', pattern: /xox[bprs]-[A-Za-z0-9-]+/, severity: 'high' },
   { label: 'Stack Trace', pattern: /at\s+\S+\s+\([^)]*:\d+:\d+\)/, severity: 'medium' },

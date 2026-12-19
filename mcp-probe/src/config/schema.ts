@@ -133,6 +133,7 @@ const WorkflowConfigSchema = z.object({
   maxEntities: z.number().positive().default(2),
   modules: z.array(z.string()).optional(),
   testDataOverrides: z.record(z.record(z.unknown())).optional(),
+  runNonCrudTools: z.boolean().optional(),
 });
 
 // --- Root config ---

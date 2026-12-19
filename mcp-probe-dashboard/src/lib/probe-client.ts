@@ -5,9 +5,10 @@
 import { randomUUID } from 'crypto';
 import { eventBus, type RunEvent } from './event-emitter';
 import { createRun, updateRunProgress, completeRun, failRun } from './run-store';
-import { getOAuthTokens } from './server-store';
+import { getOAuthTokensForServer } from './server-store';
 import { getLLMConfig } from './llm-store';
 import { sanitizeHeaders, stripStackTrace } from './security';
+import { installProbeFetch, mcpServerFetch } from './probe-fetch';
 
 // Server config types (mirrored from mcp-probe to avoid import issues in Next.js)
 export interface ServerConfig {
@@ -47,7 +48,7 @@ function buildServerAuthHeaders(server: ServerConfig): Record<string, string> {
     headers[server.auth.header ?? 'X-API-Key'] = server.auth.key;
   } else if (server.auth?.type === 'oauth') {
     // Look up stored OAuth token
-    const tokens = getOAuthTokens(server.name);
+    const tokens = getOAuthTokensForServer(server);
     if (tokens?.accessToken) {
       const tokenType = tokens.tokenType ?? 'Bearer';
       // Use the token_type returned by the provider (defaults to "Bearer")
@@ -75,7 +76,9 @@ export async function startRun(params: StartRunParams): Promise<string> {
   createRun(runId, params.servers.length);
 
   // Import mcp-probe dynamically to avoid bundling issues
-  const { run } = await import('mcp-probe');
+  const probe = await import('mcp-probe');
+  installProbeFetch(probe);
+  const { run } = probe;
 
   // Read LLM config and inject into runner if enabled
   const llmSettings = getLLMConfig();
@@ -96,7 +99,7 @@ export async function startRun(params: StartRunParams): Promise<string> {
       // For OAuth servers, inject the stored token as bearer auth for the runner
       let auth = s.auth as any;
       if (s.auth?.type === 'oauth') {
-        const tokens = getOAuthTokens(s.name);
+        const tokens = getOAuthTokensForServer(s);
         if (tokens?.accessToken) {
           auth = { type: 'bearer', token: tokens.accessToken };
         }
@@ -160,9 +163,9 @@ export async function startRun(params: StartRunParams): Promise<string> {
  * Inspect a server — discover its capabilities.
  */
 export async function inspectServer(server: ServerConfig): Promise<any> {
-  const { MCPProbeClient } = await import('mcp-probe');
-  const { StdioTransport } = await import('mcp-probe');
-  const { HttpTransport } = await import('mcp-probe');
+  const probe = await import('mcp-probe');
+  installProbeFetch(probe);
+  const { MCPProbeClient, StdioTransport, HttpTransport } = probe;
 
   const authHeaders = buildServerAuthHeaders(server);
 
@@ -178,6 +181,7 @@ export async function inspectServer(server: ServerConfig): Promise<any> {
     transport = new HttpTransport({
       url: server.transport.url!,
       headers: { ...sanitizeHeaders(server.transport.headers), ...authHeaders },
+      fetch: mcpServerFetch,
     });
   }
 
@@ -188,10 +192,11 @@ export async function inspectServer(server: ServerConfig): Promise<any> {
   });
 
   try {
-    const discovered = await client.connect();
-    await client.disconnect();
-    return discovered;
+    return await client.connect();
   } catch (err) {
     throw new Error(`Failed to inspect server: ${(err as Error).message}`);
+  } finally {
+    // Always tear down — a stdio child may have been spawned even if connect() failed.
+    await client.disconnect().catch(() => transport.close().catch(() => {}));
   }
 }

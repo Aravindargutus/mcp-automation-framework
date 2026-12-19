@@ -171,7 +171,10 @@ async function selectModulesForProduct(
     try {
       const selector = new LLMModuleSelector(llmConfig);
       const result = await selector.selectModule(moduleScopedGroups, productName);
-      return [result.selectedModule];
+      // Only accept a module that actually exists; otherwise use the deterministic pick.
+      if (moduleScopedGroups.some((g) => g.entityName === result.selectedModule)) {
+        return [result.selectedModule];
+      }
     } catch {
       // Fall through to deterministic
     }

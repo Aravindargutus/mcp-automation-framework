@@ -4,7 +4,16 @@
  */
 import { NextResponse } from 'next/server';
 import { getLLMConfig } from '@/lib/llm-store';
-import { oauthLimiter, RateLimitError } from '@/lib/security';
+import { oauthLimiter, RateLimitError, ValidationError, isLocalOllamaUrl, normalizeHostname } from '@/lib/security';
+import { safeFetch } from '@/lib/safe-fetch';
+
+/** Short, fixed message for a failed LLM call — never echo the response body. */
+function httpError(status: number): string {
+  if (status === 401 || status === 403) return `API error ${status}: authentication failed. Check the API key.`;
+  if (status === 404) return 'API error 404: endpoint or model not found. Check the base URL and model.';
+  if (status === 429) return 'API error 429: rate limited by the provider.';
+  return `API error ${status}`;
+}
 
 export async function POST() {
   try {
@@ -18,20 +27,21 @@ export async function POST() {
 
   const config = getLLMConfig();
 
-  const isOllama = config?.baseUrl
-    ? config.baseUrl.includes('localhost:11434') || config.baseUrl.includes('127.0.0.1:11434')
-    : false;
+  const isOllama = isLocalOllamaUrl(config?.baseUrl);
 
   if (!config?.enabled || (!config.apiKey && !isOllama)) {
     return NextResponse.json({ ok: false, error: 'LLM judge not configured' });
   }
 
   try {
-    const isAnthropic = config.baseUrl.includes('anthropic.com');
+    const host = normalizeHostname(new URL(config.baseUrl).hostname);
+    const isAnthropic = host === 'anthropic.com' || host.endsWith('.anthropic.com');
+    // Loopback is only reachable for a local Ollama server; private ranges never.
+    const fetchOpts = { allowLocalhost: isOllama, fieldName: 'baseUrl', maxBytes: 262_144 };
 
     if (isAnthropic) {
       // Anthropic Messages API
-      const res = await fetch(`${config.baseUrl}/v1/messages`, {
+      const res = await safeFetch(`${config.baseUrl.replace(/\/$/, '')}/v1/messages`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -44,11 +54,10 @@ export async function POST() {
           messages: [{ role: 'user', content: 'Respond with: ok' }],
         }),
         signal: AbortSignal.timeout(15000),
-      });
+      }, fetchOpts);
 
       if (!res.ok) {
-        const err = await res.text();
-        return NextResponse.json({ ok: false, error: `API error ${res.status}: ${err.slice(0, 200)}` });
+        return NextResponse.json({ ok: false, error: httpError(res.status) });
       }
 
       const data = await res.json();
@@ -63,7 +72,7 @@ export async function POST() {
       if (config.apiKey) {
         headers['Authorization'] = `Bearer ${config.apiKey}`;
       }
-      const res = await fetch(`${config.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+      const res = await safeFetch(`${config.baseUrl.replace(/\/$/, '')}/chat/completions`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -72,11 +81,10 @@ export async function POST() {
           messages: [{ role: 'user', content: 'Respond with: ok' }],
         }),
         signal: AbortSignal.timeout(15000),
-      });
+      }, fetchOpts);
 
       if (!res.ok) {
-        const err = await res.text();
-        return NextResponse.json({ ok: false, error: `API error ${res.status}: ${err.slice(0, 200)}` });
+        return NextResponse.json({ ok: false, error: httpError(res.status) });
       }
 
       const data = await res.json();
@@ -86,7 +94,10 @@ export async function POST() {
         tokensUsed: data.usage?.total_tokens,
       });
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof ValidationError) {
+      return NextResponse.json({ ok: false, error: err.message });
+    }
     return NextResponse.json({
       ok: false,
       error: isOllama

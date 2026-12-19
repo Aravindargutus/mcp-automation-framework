@@ -120,10 +120,16 @@ export class RawMCPClient {
     // Register pending request BEFORE sending so HTTP synchronous responses
     // aren't lost (HTTP transport emits 'message' inside send())
     const responsePromise = this.waitForResponse(id as string | number, timeoutMs);
+    // Mark the rejection handled now: a transport 'close' or timeout may reject
+    // it while send() is still in flight, or after a send failure when nobody
+    // awaits it. The real outcome is still read by awaiting it below.
+    responsePromise.catch(() => {});
 
     try {
       await this.transport.send(message as JSONRPCMessage);
     } catch (err) {
+      // Settle the pending request now so its timer does not fire later.
+      this.pendingRequests.get(id as string | number)?.reject(err as Error);
       this.pendingRequests.delete(id as string | number);
       return { message: null, error: err as Error, durationMs: Date.now() - startTime };
     }

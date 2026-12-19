@@ -2,7 +2,8 @@ import { NextResponse } from 'next/server';
 import { getServer, setOAuthTokens } from '@/lib/server-store';
 import { exchangeAuthorization } from '@modelcontextprotocol/sdk/client/auth.js';
 import { retrieveVerifier } from '@/lib/pkce-store';
-import { verifyState, validateUrl, sanitizeErrorMessage } from '@/lib/security';
+import { verifyState, validateUrl, sanitizeErrorMessage, urlOrigin } from '@/lib/security';
+import { safeFetch, safeFetchFn } from '@/lib/safe-fetch';
 
 /**
  * GET /api/oauth/callback?code=...&state=...
@@ -79,6 +80,7 @@ export async function GET(req: Request) {
         codeVerifier,
         redirectUri,
         resource: serverUrl ? new URL(serverUrl) : undefined,
+        fetchFn: safeFetchFn({ fieldName: 'tokenEndpoint' }),
       });
 
       setOAuthTokens(serverName, {
@@ -88,6 +90,8 @@ export async function GET(req: Request) {
           ? Date.now() + tokens.expires_in * 1000
           : undefined,
         tokenType: tokens.token_type ?? 'Bearer',
+        // Bind the token to the MCP server it was requested for.
+        resourceOrigin: urlOrigin(serverUrl) ?? urlOrigin(getServer(serverName)?.transport?.url) ?? undefined,
       });
 
       return redirectToResult(req, { success: true, serverName });
@@ -117,7 +121,7 @@ export async function GET(req: Request) {
   }
 
   try {
-    const tokenRes = await fetch(tokenUrl, {
+    const tokenRes = await safeFetch(tokenUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({
@@ -127,7 +131,7 @@ export async function GET(req: Request) {
         client_id: (oauth as any).clientId,
         client_secret: (oauth as any).clientSecret,
       }),
-    });
+    }, { fieldName: 'tokenUrl' });
 
     if (!tokenRes.ok) {
       return redirectToResult(req, { error: `Token exchange failed (status ${tokenRes.status})` });
@@ -142,6 +146,7 @@ export async function GET(req: Request) {
         ? Date.now() + tokenData.expires_in * 1000
         : undefined,
       tokenType: tokenData.token_type ?? 'Bearer',
+      resourceOrigin: urlOrigin(server.transport?.url) ?? undefined,
     });
 
     return redirectToResult(req, { success: true, serverName });

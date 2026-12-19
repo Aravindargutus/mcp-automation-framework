@@ -206,18 +206,48 @@ export function generateMessageTests(): TestCase[] {
       async run(ctx: TestRunContext): Promise<TestCaseResult> {
         const assert = new AssertHelper();
 
-        // Send a notification (no id field) and verify we don't get a response
+        // Watch the wire while the notification is in flight. A response to a
+        // notification can carry no request id, so it shows up as a
+        // result/error message with a null/missing id (or echoing the bogus
+        // requestId we cancelled). Late answers to earlier requests carry their
+        // own ids and are ignored.
+        const stray: unknown[] = [];
+        const listener = (msg: unknown) => {
+          if (!msg || typeof msg !== 'object') return;
+          const m = msg as Record<string, unknown>;
+          if (m.method !== undefined) return; // server request/notification
+          if (!('result' in m) && !('error' in m)) return;
+          if (m.id === undefined || m.id === null || m.id === '__nonexistent__') stray.push(m);
+        };
+        ctx.transport.on('message', listener);
+
         const beforeTime = Date.now();
-        await ctx.rawClient.sendNotification('notifications/cancelled', {
-          requestId: '__nonexistent__',
-          reason: 'test',
-        });
+        try {
+          await ctx.rawClient.sendNotification('notifications/cancelled', {
+            requestId: '__nonexistent__',
+            reason: 'test',
+          });
+          await new Promise((r) => setTimeout(r, 1000));
+        } finally {
+          ctx.transport.off('message', listener);
+        }
 
-        // Wait a short time — if a response comes, it's a violation
-        await new Promise((r) => setTimeout(r, 1000));
+        assert.ok(
+          stray.length === 0,
+          'No response for notification',
+          stray.length === 0
+            ? 'Waited 1s, no response to the notification was received'
+            : `Server answered a notification: ${JSON.stringify(stray[0]).slice(0, 300)}`,
+        );
 
-        // If we're still here without an error, the server correctly didn't respond
-        assert.ok(true, 'No response for notification', `Waited 1s, no response received`);
+        // Silence only means something if the server is still there to answer.
+        const ping = await ctx.client.ping();
+        const alive = !ping.error && ping.message !== null && 'result' in (ping.message as Record<string, unknown>);
+        assert.ok(
+          alive,
+          'Server still responsive after notification',
+          alive ? 'Server answered ping after the notification' : `Ping after the notification failed: ${ping.error?.message ?? 'error response'}`,
+        );
         assert.info('notification-latency', `Notification sent in ${Date.now() - beforeTime}ms`);
 
         return { assertions: assert.assertions };

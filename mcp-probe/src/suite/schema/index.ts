@@ -10,11 +10,31 @@
  */
 import type { TestSuite, TestCase, TestRunContext, TestCaseResult } from '../types.js';
 import { AssertHelper } from '../types.js';
-import type { DiscoveredServer, DiscoveredTool } from '../../client/mcp-client.js';
+import type { DiscoveredServer, DiscoveredTool, ToolCallTrace } from '../../client/mcp-client.js';
 import type { ServerConfig } from '../../config/schema.js';
 import { isValidJsonSchema, validateAgainstSchema } from './validator.js';
 import { generateFuzzedInputs } from './fuzzer.js';
 import { classifyToolSafety, isSafeToFuzz } from './tool-safety.js';
+import { failOnTransportError } from '../error-handling/transport-failure.js';
+
+function previewResponse(response: unknown, maxLen = 300): string {
+  let text: string;
+  try {
+    text = JSON.stringify(response) ?? String(response);
+  } catch {
+    text = String(response);
+  }
+  return text.length > maxLen ? `${text.slice(0, maxLen)}...` : text;
+}
+
+function summarizeTrace(trace: ToolCallTrace): Record<string, unknown> {
+  return {
+    isError: trace.isError,
+    durationMs: trace.durationMs,
+    transportError: trace.transportError,
+    response: previewResponse(trace.response, 2048),
+  };
+}
 
 export class SchemaSuite implements TestSuite {
   name = 'schema';
@@ -169,6 +189,7 @@ export class SchemaSuite implements TestSuite {
 
   private createFuzzTests(tool: DiscoveredTool): TestCase[] {
     const fuzzedInputs = generateFuzzedInputs(tool.inputSchema);
+    const required = (tool.inputSchema?.required ?? []) as string[];
 
     return fuzzedInputs.map((input) => ({
       id: `schema.tool.${tool.name}.fuzz.${input.category}.${input.label.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 50)}`,
@@ -178,41 +199,66 @@ export class SchemaSuite implements TestSuite {
       async run(ctx: TestRunContext): Promise<TestCaseResult> {
         const assert = new AssertHelper();
 
-        // First validate against schema
-        if (tool.inputSchema && input.data !== null && typeof input.data === 'object') {
+        // Self-check of the generator: inputs meant to be valid must match the schema.
+        if (input.category === 'valid' && tool.inputSchema && input.data !== null && typeof input.data === 'object') {
           const validation = validateAgainstSchema(input.data, tool.inputSchema);
-          if (input.expectValid) {
-            assert.ok(validation.valid, 'Input validates against schema');
+          assert.ok(validation.valid, 'Input validates against schema');
+        }
+
+        // Every category calls the server; a hang or crash always fails.
+        const trace = await ctx.client.callTool(tool.name, input.data);
+        assert.info('response-time', `Response in ${trace.durationMs}ms`);
+        const metadata = {
+          input: { method: 'tools/call', params: { name: tool.name, arguments: input.data } },
+          actual: summarizeTrace(trace),
+        };
+        if (failOnTransportError(assert, trace, 'Server answered (no crash or timeout)', `"${tool.name}" with ${input.category} input`)) {
+          return { assertions: assert.assertions, metadata };
+        }
+
+        switch (input.category) {
+          case 'valid':
+            assert.ok(!trace.isError, 'Tool call did not error',
+              trace.isError ? `Server returned an error for valid input: ${previewResponse(trace.response)}` : undefined);
+            break;
+
+          case 'missing_required':
+          case 'wrong_type':
+            // Input violates the declared schema: expect a JSON-RPC error or an isError result.
+            assert.ok(trace.isError, 'Server rejected input that violates the schema',
+              trace.isError
+                ? 'Server returned an error for schema-violating input'
+                : `Server accepted schema-violating input (${input.label}) and returned a success result`);
+            break;
+
+          case 'boundary': {
+            // `arguments` that is not an object. null may be read as "no arguments",
+            // which is only acceptable when the tool has no required fields.
+            const lenientOk = input.data === null && required.length === 0;
+            if (lenientOk) {
+              assert.warn(trace.isError, 'non-object-arguments-rejected',
+                trace.isError ? 'Server rejected null arguments' : 'Server treated null arguments as empty (tool has no required fields)');
+            } else {
+              assert.ok(trace.isError, 'Server rejected non-object arguments',
+                trace.isError
+                  ? 'Server returned an error for non-object arguments'
+                  : `Server accepted ${input.label.toLowerCase()} as tool arguments and returned a success result`);
+            }
+            break;
+          }
+
+          case 'injection': {
+            // The server may accept or reject the string; either way it must answer
+            // with a well-formed result (content array) or an error.
+            const result = trace.response as Record<string, unknown> | undefined;
+            const wellFormed = trace.isError || (result !== undefined && result !== null && Array.isArray(result.content));
+            assert.ok(wellFormed, 'Server returned a well-formed result or error',
+              wellFormed ? undefined : `Malformed response to ${input.label}: ${previewResponse(trace.response)}`);
+            break;
           }
         }
 
-        // For valid inputs on safe tools, actually call the tool
-        if (input.expectValid && input.category === 'valid') {
-          try {
-            const trace = await ctx.client.callTool(tool.name, input.data);
-            assert.ok(!trace.isError, 'Tool call did not error');
-            assert.info('response-time', `Response in ${trace.durationMs}ms`);
-          } catch (err) {
-            assert.ok(false, 'Tool call completed', (err as Error).message);
-          }
-        }
-
-        // For invalid inputs, call and verify graceful error (not crash)
-        if (!input.expectValid && input.category === 'missing_required') {
-          try {
-            const trace = await ctx.client.callTool(tool.name, input.data);
-            // We expect an error response, not a crash
-            assert.ok(
-              trace.isError || trace.response !== undefined,
-              'Server handled invalid input gracefully (did not crash)',
-            );
-          } catch (err) {
-            // Transport error = crash = bad
-            assert.ok(false, 'Server crashed on invalid input', (err as Error).message);
-          }
-        }
-
-        return { assertions: assert.assertions };
+        return { assertions: assert.assertions, metadata };
       },
     }));
   }

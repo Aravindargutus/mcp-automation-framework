@@ -41,7 +41,11 @@ export function generateAgenticLoopTests(
 ): TestCase[] {
   if (discovered.tools.length < MIN_TOOLS) return [];
 
-  const validToolNames = new Set(discovered.tools.map((t) => t.name));
+  // `discovered` is the callable (safe) view built by the suite. The executor
+  // only runs tools from this list, whatever the model asks for — tool outputs
+  // fed back to the model may try to steer it to other tools.
+  const callableToolNames = new Set(discovered.tools.map((t) => t.name));
+  const knownResourceUris = new Set((discovered.resources ?? []).map((r) => r.uri));
 
   return [
     {
@@ -109,20 +113,24 @@ export function generateAgenticLoopTests(
 
             // Handle "call_tool"
             if (action === 'call_tool') {
-              const toolName = parsed.toolName as string;
-              const args = (parsed.args as Record<string, unknown>) ?? {};
+              const toolName = typeof parsed.toolName === 'string' ? parsed.toolName : String(parsed.toolName);
+              const rawArgs = parsed.args;
+              const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+                ? rawArgs as Record<string, unknown>
+                : {};
               const reasoning = (parsed.reasoning as string) ?? '';
 
-              if (!validToolNames.has(toolName)) {
+              if (!callableToolNames.has(toolName)) {
                 history.push({
                   action: { step: iteration + 1, action: 'call_tool', toolName, args, reasoning },
                   observation: {
                     step: iteration + 1,
-                    response: `Tool "${toolName}" not found`,
+                    response: `Refused: tool "${toolName}" is not in the list of tools this test may call`,
                     isError: true,
                     durationMs: 0,
                   },
                 });
+                assert.info(`loop-${iteration + 1}`, `Refused model-chosen tool "${toolName}" (not callable in this test)`);
                 errorsEncountered++;
                 continue;
               }
@@ -171,8 +179,23 @@ export function generateAgenticLoopTests(
 
             // Handle "read_resource"
             if (action === 'read_resource') {
-              const uri = parsed.uri as string;
+              const uri = typeof parsed.uri === 'string' ? parsed.uri : String(parsed.uri);
               const reasoning = (parsed.reasoning as string) ?? '';
+
+              if (!knownResourceUris.has(uri)) {
+                history.push({
+                  action: { step: iteration + 1, action: 'read_resource', uri, reasoning },
+                  observation: {
+                    step: iteration + 1,
+                    response: `Refused: resource "${uri}" is not in the server's resource list`,
+                    isError: true,
+                    durationMs: 0,
+                  },
+                });
+                assert.info(`loop-${iteration + 1}`, `Refused model-chosen resource "${uri}" (not listed by the server)`);
+                errorsEncountered++;
+                continue;
+              }
 
               try {
                 const result = await ctx.client.readResource(uri);
@@ -244,7 +267,7 @@ export function generateAgenticLoopTests(
         }
 
         metadata = {
-          input: { task: TASK, availableTools: [...validToolNames] },
+          input: { task: TASK, availableTools: [...callableToolNames] },
           expected: { description: 'Agent explores server using 2+ different tools' },
           actual: {
             iterations: history.length,

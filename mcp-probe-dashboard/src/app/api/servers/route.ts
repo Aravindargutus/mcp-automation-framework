@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
-import { listServers, addServer, removeServer, getServer } from '@/lib/server-store';
+import { listServers, addServer, removeServer, getServer, removeOAuthTokens } from '@/lib/server-store';
 import { maskSecret, maskUrlSecrets, isMasked } from '@/lib/mask-utils';
-import { validateServerConfig, mutationLimiter, RateLimitError, ValidationError } from '@/lib/security';
+import { validateServerConfigResolved, urlOrigin, mutationLimiter, RateLimitError, ValidationError } from '@/lib/security';
 import type { ServerConfig } from '@/lib/probe-client';
 
 /** Mask all secret fields in a server config before sending to the browser. */
@@ -24,6 +24,17 @@ function maskServerSecrets(server: ServerConfig): ServerConfig {
   return masked;
 }
 
+/**
+ * Where a server's credentials are sent: the origin of transport.url for
+ * http/sse, or null for stdio (a local process, no network destination).
+ */
+function destinationOrigin(server: Pick<ServerConfig, 'transport'> | undefined): string | null {
+  if (!server?.transport || server.transport.type === 'stdio') return null;
+  return urlOrigin(server.transport.url);
+}
+
+const SECRET_LABELS = { token: 'bearer token', key: 'API key', clientSecret: 'OAuth client secret' } as const;
+
 export async function GET() {
   const servers = listServers().map(maskServerSecrets);
   return NextResponse.json(servers);
@@ -41,9 +52,9 @@ export async function POST(req: Request) {
 
   const body = await req.json();
 
-  // Validate server config
+  // Validate server config (including a DNS check of transport.url)
   try {
-    validateServerConfig(body);
+    await validateServerConfigResolved(body);
   } catch (err) {
     if (err instanceof ValidationError) {
       return NextResponse.json({ error: err.message }, { status: 400 });
@@ -51,14 +62,44 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Invalid server configuration' }, { status: 400 });
   }
 
-  // If auth fields contain masked sentinels, preserve the stored originals
+  const existing = getServer(body.name);
+  const oldOrigin = destinationOrigin(existing);
+  const newOrigin = destinationOrigin(body);
+  // Credentials stay bound to where they were configured to go. For http/sse
+  // the destination is the URL origin (scheme + host + port); stdio servers
+  // have no network destination, so a kept secret is fine there.
+  const destinationChanged = body.transport.type !== 'stdio' && (!existing || newOrigin !== oldOrigin);
+  // The legacy OAuth flow also sends the client secret to auth.tokenUrl.
+  const tokenUrlChanged = urlOrigin(body.auth?.tokenUrl) !== urlOrigin(existing?.auth?.tokenUrl);
+
+  // Masked values mean "keep the stored secret" — only allowed when the
+  // secret would still go to the same place.
   if (body.auth) {
-    const existing = getServer(body.name);
-    if (existing?.auth) {
-      if (isMasked(body.auth.token)) body.auth.token = existing.auth.token;
-      if (isMasked(body.auth.key)) body.auth.key = existing.auth.key;
-      if (isMasked(body.auth.clientSecret)) body.auth.clientSecret = existing.auth.clientSecret;
+    for (const field of ['token', 'key', 'clientSecret'] as const) {
+      if (!isMasked(body.auth[field])) continue;
+      const stored = existing?.auth?.[field];
+      if (!stored) {
+        body.auth[field] = undefined;
+        continue;
+      }
+      if (destinationChanged || (field === 'clientSecret' && tokenUrlChanged)) {
+        const what = field === 'clientSecret' && !destinationChanged ? 'auth.tokenUrl' : 'transport.url';
+        return NextResponse.json(
+          {
+            error:
+              `${what} now points to a different address (scheme, host or port) than when the ${SECRET_LABELS[field]} was saved. ` +
+              `Re-enter the ${SECRET_LABELS[field]} to use it with the new address.`,
+          },
+          { status: 400 },
+        );
+      }
+      body.auth[field] = stored;
     }
+  }
+
+  // OAuth tokens were issued for the old server; never send them to a new origin.
+  if (existing && oldOrigin !== newOrigin) {
+    removeOAuthTokens(body.name);
   }
 
   addServer(body);

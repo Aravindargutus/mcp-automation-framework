@@ -10,7 +10,7 @@
 import { Command } from 'commander';
 import chalk from 'chalk';
 import { loadConfig, ConfigLoadError } from '../config/loader.js';
-import { run } from '../runner/runner.js';
+import { run, withDefaultTimeout } from '../runner/runner.js';
 import { writeJsonReport } from '../reporter/json.js';
 import { writeHtmlReport } from '../reporter/html.js';
 import { writeJunitReport } from '../reporter/junit.js';
@@ -157,7 +157,7 @@ program
           });
         }
 
-        const client = new MCPProbeClient(transport, serverConfig);
+        const client = new MCPProbeClient(transport, withDefaultTimeout(serverConfig, config));
 
         try {
           const discovered = await client.connect();
@@ -200,9 +200,16 @@ program
             }
           }
 
-          await client.disconnect();
         } catch (err) {
           console.error(chalk.red(`  Connection failed: ${(err as Error).message}`));
+        } finally {
+          // Always tear down the transport — on connect failure the child
+          // process is otherwise left running until the CLI exits.
+          try {
+            await client.disconnect();
+          } catch {
+            await transport.close().catch(() => {});
+          }
         }
       }
       console.log();

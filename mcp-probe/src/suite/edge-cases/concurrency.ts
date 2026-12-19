@@ -11,6 +11,7 @@ import { AssertHelper } from '../types.js';
 import type { DiscoveredServer, DiscoveredTool } from '../../client/mcp-client.js';
 import type { ServerConfig } from '../../config/schema.js';
 import { generateValidValue } from '../schema/fuzzer.js';
+import { describeTransportFailure, rawTransportFailure, wasBlocked } from '../error-handling/transport-failure.js';
 
 function truncateResponse(obj: unknown, maxLen = 2048): unknown {
   try {
@@ -69,7 +70,9 @@ export function generateConcurrencyTests(discovered: DiscoveredServer, _serverCo
               `Parallel call "${toolsToCall[i].name}" succeeded`,
               !trace.isError
                 ? `PASS: "${toolsToCall[i].name}" responded successfully in ${trace.durationMs}ms during concurrent execution`
-                : `FAIL: "${toolsToCall[i].name}" returned isError=true during parallel execution — may fail under concurrency`,
+                : trace.transportError
+                  ? `FAIL: "${toolsToCall[i].name}" during parallel execution: ${describeTransportFailure(trace.transportError)}`
+                  : `FAIL: "${toolsToCall[i].name}" returned isError=true during parallel execution — may fail under concurrency`,
             );
           }
 
@@ -123,7 +126,8 @@ export function generateConcurrencyTests(discovered: DiscoveredServer, _serverCo
             `All 3 parallel calls succeeded (${succeeded}/3)`,
             succeeded === 3
               ? `PASS: All 3 concurrent calls to "${tool.name}" succeeded — server handles parallel requests well`
-              : `FAIL: Only ${succeeded}/3 concurrent calls to "${tool.name}" succeeded — server may have race conditions or concurrency limits`,
+              : `FAIL: Only ${succeeded}/3 concurrent calls to "${tool.name}" succeeded — server may have race conditions or concurrency limits` +
+                results.filter((r) => r.transportError).map((r) => `; ${describeTransportFailure(r.transportError!)}`).join(''),
           );
           assert.info('timings', results.map((r, i) => `call${i + 1}: ${r.durationMs}ms`).join(', '));
           metadata = {
@@ -244,12 +248,15 @@ export function generateConcurrencyTests(discovered: DiscoveredServer, _serverCo
         try {
           // Get the next request ID that will be used
           const nextId = ctx.rawClient.nextId();
+          // Per spec the server SHOULD NOT answer a cancelled request, so don't
+          // wait the full request timeout for it.
+          const waitMs = Math.min(ctx.requestTimeoutMs, 5_000);
 
           // Start a tool call (don't await yet)
           const callPromise = ctx.rawClient.sendRequest('tools/call', {
             name: tool.name,
             arguments: args,
-          }, ctx.requestTimeoutMs);
+          }, waitMs);
 
           // Immediately send cancellation
           await ctx.rawClient.sendNotification('notifications/cancelled', {
@@ -257,47 +264,55 @@ export function generateConcurrencyTests(discovered: DiscoveredServer, _serverCo
             reason: 'mcp-probe cancellation test',
           });
 
-          // Wait for whatever happens
           const response = await callPromise;
-
-          // Server should either:
-          // 1. Complete normally (didn't process cancellation in time)
-          // 2. Return a cancellation error
-          // Either is acceptable — we just don't want a crash
-          const responded = response.message !== null || response.error !== undefined;
-          assert.ok(
-            responded,
-            'Server responded after cancellation attempt',
-            responded
-              ? `PASS: Server responded after cancellation was sent — did not crash or hang`
-              : `FAIL: Server returned null response after cancellation — may have entered an inconsistent state`,
-          );
-
-          if (response.error) {
-            assert.info('cancellation-result', `Server acknowledged cancellation — returned error: ${response.error.message}`);
-          } else {
-            assert.info('cancellation-result', 'Request completed despite cancellation (acceptable — server may process faster than cancellation arrives)');
+          if (wasBlocked(response)) {
+            // Safety policy refused the call; the runner reports the test as skipped.
+            return { assertions: assert.assertions };
           }
+
+          // Outcome of the cancelled call. Acceptable: a well-formed response
+          // (completed before the cancel landed, or a cancellation error), or no
+          // response at all (cancellation honored). Not acceptable: the
+          // connection dropping, or a malformed response.
+          const failure = rawTransportFailure(response);
+          let outcome: string;
+          if (response.message) {
+            const msg = response.message as Record<string, unknown>;
+            const wellFormed = msg.id === nextId && ('result' in msg || 'error' in msg);
+            assert.ok(wellFormed, 'Response to cancelled request is well-formed',
+              wellFormed
+                ? `PASS: Server answered the cancelled request with a ${'error' in msg ? 'JSON-RPC error' : 'result'}`
+                : `FAIL: Response to the cancelled request is malformed: ${JSON.stringify(msg).slice(0, 300)}`);
+            outcome = 'error' in msg ? 'json-rpc-error' : 'completed';
+          } else if (failure?.timedOut) {
+            assert.info('cancellation-result', `No response within ${waitMs}ms — server honored the cancellation (spec: SHOULD NOT respond)`);
+            outcome = 'no-response';
+          } else {
+            assert.ok(false, 'Connection survived cancellation',
+              `FAIL: ${describeTransportFailure(failure ?? { message: 'no response', timedOut: false })}`);
+            outcome = 'transport-failure';
+          }
+
+          // The server must still be responsive after the cancellation.
+          const ping = await ctx.client.ping();
+          const pingFailure = rawTransportFailure(ping);
+          const alive = !pingFailure && ping.message !== null && 'result' in (ping.message as Record<string, unknown>);
+          assert.ok(alive, 'Server responsive after cancellation',
+            alive
+              ? 'PASS: Server answered ping after the cancellation'
+              : `FAIL: Server did not answer ping after the cancellation — ${pingFailure ? describeTransportFailure(pingFailure) : 'ping returned an error'}`);
+
           metadata = {
             input: { method: 'tools/call + notifications/cancelled', params: { toolCall: { name: tool.name, arguments: args }, cancellation: { requestId: nextId, reason: 'mcp-probe cancellation test' } } },
-            expected: { description: 'Server responds without crashing (may complete normally or acknowledge cancellation)' },
-            actual: truncateResponse({ hasResponse: !!response.message, hasError: !!response.error, error: response.error?.message }),
+            expected: { description: 'Well-formed response or no response to the cancelled call; server still answers ping' },
+            actual: truncateResponse({ outcome, error: response.error?.message, pingOk: alive }),
           };
         } catch (err) {
-          // Timeout or transport error
-          const msg = (err as Error).message;
-          const crashed = msg.includes('closed') || msg.includes('EPIPE');
-          assert.warn(
-            !crashed,
-            'cancellation-no-crash',
-            crashed
-              ? `WARN: Server connection lost after cancellation attempt — ${msg}. The server may have crashed when processing the cancellation notification.`
-              : `PASS: Server handled cancellation gracefully — ${msg}`,
-          );
+          assert.ok(false, 'Cancellation test completed', `FAIL: ${(err as Error).message}`);
           metadata = {
             input: { method: 'tools/call + notifications/cancelled', params: { name: tool.name, arguments: args } },
             expected: { description: 'Server handles cancellation without crashing' },
-            actual: { error: msg, connectionLost: crashed },
+            actual: { error: (err as Error).message },
           };
         }
 

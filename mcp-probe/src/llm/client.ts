@@ -10,9 +10,30 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { LLMJudgeConfig } from '../config/schema.js';
 import type { ChatMessage, ChatOptions, LLMCallResult } from './types.js';
+import type { FetchLike } from '../transport/types.js';
 
 const MAX_RETRIES = 3;
 const CALL_TIMEOUT_MS = 60_000;
+
+export interface LLMClientOptions {
+  /**
+   * fetch implementation for LLM HTTP calls (OpenAI-compatible endpoint and the
+   * Anthropic SDK). Defaults to the process-wide default (see setLLMClientFetch),
+   * which is global fetch. Embedders use this to enforce network policy.
+   */
+  fetch?: FetchLike;
+}
+
+let defaultFetch: FetchLike | undefined;
+
+/**
+ * Set the fetch used by LLMClient instances that were not given an explicit
+ * `fetch` option (e.g. clients created internally by suites / the agentic
+ * runner). Pass undefined to restore global fetch.
+ */
+export function setLLMClientFetch(fn: FetchLike | undefined): void {
+  defaultFetch = fn;
+}
 
 export class LLMClient {
   private baseUrl: string;
@@ -22,8 +43,10 @@ export class LLMClient {
   private isAnthropic: boolean;
   private anthropicClient: Anthropic | null = null;
   private _totalTokensUsed = 0;
+  private fetchFn: FetchLike | undefined;
 
-  constructor(config: LLMJudgeConfig) {
+  constructor(config: LLMJudgeConfig, options: LLMClientOptions = {}) {
+    this.fetchFn = options.fetch ?? defaultFetch;
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
     this.apiKey =
       typeof config.apiKey === 'string'
@@ -34,7 +57,10 @@ export class LLMClient {
     this.isAnthropic = this.baseUrl.includes('anthropic.com');
 
     if (this.isAnthropic) {
-      this.anthropicClient = new Anthropic({ apiKey: this.apiKey });
+      this.anthropicClient = new Anthropic({
+        apiKey: this.apiKey,
+        ...(this.fetchFn ? { fetch: this.fetchFn as typeof fetch } : {}),
+      });
     }
   }
 
@@ -181,7 +207,7 @@ export class LLMClient {
           headers['Authorization'] = `Bearer ${this.apiKey}`;
         }
 
-        const response = await fetch(url, {
+        const response = await (this.fetchFn ?? fetch)(url, {
           method: 'POST',
           headers,
           body: JSON.stringify(body),

@@ -10,18 +10,30 @@
  * - Last-Event-ID for resumable SSE streams
  */
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import type { MCPTransport, HttpTransportOptions, TransportEvents, TransportMetrics } from './types.js';
+import type { MCPTransport, HttpTransportOptions, TransportEvents, TransportMetrics, FetchLike } from './types.js';
 
 const MCP_PROTOCOL_VERSION = '2025-11-25';
 
+let defaultFetch: FetchLike | undefined;
+
 /**
- * Wrapper around global fetch that disables caching.
+ * Set the fetch used by HttpTransport instances that were not given an
+ * explicit `fetch` option (e.g. transports created internally by run() /
+ * runAgentic()). Pass undefined to restore global fetch.
+ */
+export function setHttpTransportFetch(fn: FetchLike | undefined): void {
+  defaultFetch = fn;
+}
+
+/**
+ * Wrapper around fetch that disables caching.
  * Next.js patches the global fetch with caching/deduplication behavior
  * that breaks real-time MCP communication. This ensures every request
  * actually hits the network.
  */
-function mcpFetch(url: string, init: RequestInit): Promise<Response> {
-  return fetch(url, { ...init, cache: 'no-store' } as RequestInit);
+function mcpFetch(fetchFn: FetchLike | undefined, url: string, init: RequestInit): Promise<Response> {
+  const f: FetchLike = fetchFn ?? defaultFetch ?? fetch;
+  return f(url, { ...init, cache: 'no-store' } as RequestInit);
 }
 
 export class HttpAuthRequiredError extends Error {
@@ -84,7 +96,7 @@ export class HttpTransport implements MCPTransport {
     this._metrics.messagesSent++;
     this._metrics.lastActivityAt = Date.now();
 
-    const resp = await mcpFetch(this.options.url, {
+    const resp = await mcpFetch(this.options.fetch, this.options.url, {
       method: 'POST',
       headers: {
         ...this.buildHeaders(),
@@ -162,7 +174,7 @@ export class HttpTransport implements MCPTransport {
     }
 
     try {
-      const resp = await mcpFetch(this.options.url, {
+      const resp = await mcpFetch(this.options.fetch, this.options.url, {
         method: 'GET',
         headers,
         signal: this.sseController.signal,
@@ -188,7 +200,7 @@ export class HttpTransport implements MCPTransport {
     // Send DELETE to terminate session (per spec)
     if (this.sessionId) {
       try {
-        await mcpFetch(this.options.url, {
+        await mcpFetch(this.options.fetch, this.options.url, {
           method: 'DELETE',
           headers: this.buildHeaders(),
         });

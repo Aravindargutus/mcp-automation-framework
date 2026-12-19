@@ -90,7 +90,8 @@ export function generateLatencyTests(
       for (let i = 0; i < iterations; i++) {
         try {
           const trace = await ctx.client.callTool(tool.name, args);
-          durations.push(trace.durationMs);
+          // A timeout or dropped connection is a failed call, not a latency sample.
+          durations.push(trace.transportError ? -1 : trace.durationMs);
         } catch {
           // Count errors but don't stop
           durations.push(-1);

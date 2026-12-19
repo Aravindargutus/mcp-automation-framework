@@ -13,6 +13,7 @@ import { LLMClient } from './client.js';
 import type { LLMJudgeConfig } from '../config/schema.js';
 import type { EntityGroup } from '../suite/workflow/types.js';
 import type { ChatMessage } from './types.js';
+import { UNTRUSTED_DATA_RULE, truncateText, wrapUntrusted } from './untrusted-data.js';
 
 export interface ModuleSelectionResult {
   selectedModule: string;
@@ -36,7 +37,7 @@ export class LLMModuleSelector {
     productName: string,
   ): Promise<ModuleSelectionResult> {
     const summary = entityGroups.map((g) => ({
-      name: g.entityName,
+      name: truncateText(g.entityName, 200),
       createTools: g.create.length,
       readTools: g.read.length,
       updateTools: g.update.length,
@@ -58,11 +59,13 @@ Selection criteria (in priority order):
 3. Prefer modules with more total tools (tests more functionality)
 4. Prefer well-known entity names (e.g., Leads > Custom_Module_1)
 
+${UNTRUSTED_DATA_RULE}
+
 Respond ONLY with JSON: { "selectedModule": "exact_module_name", "reasoning": "brief explanation", "confidence": 0.0-1.0 }`,
       },
       {
         role: 'user',
-        content: `Product: ${productName}\n\nAvailable modules:\n${JSON.stringify(summary, null, 2)}`,
+        content: `Product:\n${wrapUntrusted('product_name', truncateText(productName, 200))}\n\nAvailable modules:\n${wrapUntrusted('module_summary', truncateText(JSON.stringify(summary, null, 2), 8000))}`,
       },
     ];
 

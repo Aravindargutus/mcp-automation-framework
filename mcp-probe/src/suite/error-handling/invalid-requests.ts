@@ -11,6 +11,7 @@ import type { TestCase, TestRunContext, TestCaseResult } from '../types.js';
 import { AssertHelper } from '../types.js';
 import type { DiscoveredServer } from '../../client/mcp-client.js';
 import { generateValidValue, generateWrongTypeValue } from '../schema/fuzzer.js';
+import { failOnTransportError } from './transport-failure.js';
 
 function truncateResponse(obj: unknown, maxLen = 2048): unknown {
   try {
@@ -42,7 +43,7 @@ export function generateInvalidRequestTests(discovered: DiscoveredServer): TestC
 
         try {
           const trace = await ctx.client.callTool('__nonexistent_tool_that_does_not_exist__', {});
-          assert.ok(
+          if (!failOnTransportError(assert, trace, 'Server answered call to nonexistent tool', 'Calling a nonexistent tool')) assert.ok(
             trace.isError,
             'Server returned error for nonexistent tool',
             trace.isError
@@ -202,7 +203,7 @@ export function generateInvalidRequestTests(discovered: DiscoveredServer): TestC
 
           try {
             const trace = await ctx.client.callTool(tool.name, {});
-            assert.ok(
+            if (!failOnTransportError(assert, trace, 'Server answered call with missing required args', `Calling "${tool.name}" without required args`)) assert.ok(
               trace.isError,
               'Server returned error for missing required args',
               trace.isError
@@ -256,15 +257,17 @@ export function generateInvalidRequestTests(discovered: DiscoveredServer): TestC
 
             try {
               const trace = await ctx.client.callTool(tool.name, args);
-              const handled = trace.isError || trace.response !== undefined;
+              const handled = !trace.transportError;
               assert.ok(
                 handled,
                 'Server handled wrong type gracefully (did not crash)',
                 handled
-                  ? `PASS: Server handled wrong type for "${firstRequired}" without crashing — passed ${typeof wrongValue} instead of ${propSchema.type}`
-                  : `FAIL: Server returned neither error nor response for wrong type input — this may indicate a protocol issue`,
+                  ? `PASS: Server answered wrong type for "${firstRequired}" without crashing or hanging — passed ${typeof wrongValue} instead of ${propSchema.type}`
+                  : `FAIL: Calling "${tool.name}" with a wrong-type "${firstRequired}" got no answer: ${trace.transportError!.timedOut ? 'request timed out' : 'transport failure'} (${trace.transportError!.message})`,
               );
-              if (trace.isError) {
+              if (!handled) {
+                // Already failed above.
+              } else if (trace.isError) {
                 assert.info('behavior', `Server correctly rejected wrong type — returned isError=true`);
               } else {
                 assert.warn(false, 'expected-error',
@@ -306,13 +309,13 @@ export function generateInvalidRequestTests(discovered: DiscoveredServer): TestC
 
         try {
           const trace = await ctx.client.callTool(tool.name, null as unknown);
-          const handled = trace.isError || trace.response !== undefined;
+          const handled = !trace.transportError;
           assert.ok(
             handled,
             'Server handled null args gracefully',
             handled
               ? `PASS: Server handled null arguments for "${tool.name}" without crashing — returned ${trace.isError ? 'error' : 'response'}`
-              : `FAIL: Server returned neither error nor response when called with null arguments`,
+              : `FAIL: Calling "${tool.name}" with null arguments got no answer: ${trace.transportError!.timedOut ? 'request timed out' : 'transport failure'} (${trace.transportError!.message})`,
           );
           metadata = {
             input: { method: 'tools/call', params: { name: tool.name, arguments: null } },

@@ -3,6 +3,7 @@
  * OAuth state signing, rate limiting, header sanitization, and error handling.
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
+import { lookup as dnsLookup } from 'dns/promises';
 
 // ─── Custom error class ───────────────────────────────────────────────
 /** Thrown for user-fixable validation errors — message is safe to expose to clients. */
@@ -45,33 +46,165 @@ export function validateAuthType(type: unknown): 'bearer' | 'apikey' | 'oauth' {
 }
 
 // ─── SSRF-safe URL validation ─────────────────────────────────────────
+//
+// Policy: URLs the dashboard (or mcp-probe on its behalf) connects to must
+// point to public addresses. The one exception is `allowLocalhost`, which
+// permits loopback addresses only (127.0.0.0/8, ::1, "localhost") and is used
+// for a local Ollama server. Other private ranges stay blocked even then.
+//
+// Hostnames are checked twice: validateUrl() checks the URL text (IP literals
+// and reserved names), and assertResolvesPublic() / safeFetch() check the
+// addresses a DNS name resolves to, so names like 127.0.0.1.nip.io are caught.
 
-/** Private IP ranges and metadata endpoints that must be blocked. */
-const PRIVATE_HOST_PATTERNS = [
-  /^127\./,
-  /^10\./,
-  /^172\.(1[6-9]|2\d|3[01])\./,
-  /^192\.168\./,
-  /^169\.254\./,
-  /^0\./,
-  /^\[::1\]/,
-  /^\[fc/i,
-  /^\[fd/i,
-  /^\[fe80/i,
-];
+export type AddressKind = 'public' | 'loopback' | 'private';
+
+function parseIPv4(s: string): number[] | null {
+  const parts = s.split('.');
+  if (parts.length !== 4) return null;
+  const out: number[] = [];
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n > 255) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+function classifyIPv4(o: number[]): AddressKind {
+  const [a, b, c] = o;
+  if (a === 127) return 'loopback';
+  if (a === 0) return 'private'; // "this network", incl. 0.0.0.0
+  if (a === 10) return 'private';
+  if (a === 100 && b >= 64 && b <= 127) return 'private'; // CGNAT 100.64/10
+  if (a === 169 && b === 254) return 'private'; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return 'private';
+  if (a === 192 && b === 168) return 'private';
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return 'private'; // IETF / TEST-NET-1
+  if (a === 198 && (b === 18 || b === 19)) return 'private'; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return 'private'; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return 'private'; // TEST-NET-3
+  if (a >= 224) return 'private'; // multicast, reserved, broadcast
+  return 'public';
+}
+
+/** Expand an IPv6 address to 8 16-bit groups. Accepts embedded IPv4 and zone ids. */
+function parseIPv6(input: string): number[] | null {
+  let s = input.toLowerCase();
+  const zone = s.indexOf('%');
+  if (zone !== -1) s = s.slice(0, zone);
+  // Trailing dotted IPv4 (e.g. ::ffff:127.0.0.1)
+  const lastColon = s.lastIndexOf(':');
+  if (s.includes('.')) {
+    const v4 = parseIPv4(s.slice(lastColon + 1));
+    if (!v4) return null;
+    s = `${s.slice(0, lastColon + 1)}${((v4[0] << 8) | v4[1]).toString(16)}:${((v4[2] << 8) | v4[3]).toString(16)}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const parseGroups = (part: string): number[] | null => {
+    if (part === '') return [];
+    const groups: number[] = [];
+    for (const g of part.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      groups.push(parseInt(g, 16));
+    }
+    return groups;
+  };
+  const head = parseGroups(halves[0]);
+  const tail = halves.length === 2 ? parseGroups(halves[1]) : [];
+  if (!head || !tail) return null;
+  if (halves.length === 1) return head.length === 8 ? head : null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...new Array(missing).fill(0), ...tail];
+}
+
+function classifyIPv6(h: number[]): AddressKind {
+  const zeroUpTo = (n: number) => h.slice(0, n).every((x) => x === 0);
+  const embeddedV4 = (hi: number, lo: number) => [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+  // Only ::1 and IPv4-mapped loopback count as 'loopback'. Translated/tunnelled
+  // forms (IPv4-compatible, NAT64, 6to4) that embed a non-public IPv4 are
+  // 'private', so allowLocalhost never opens them.
+  const tunnelled = (kind: AddressKind): AddressKind => (kind === 'public' ? 'public' : 'private');
+  if (h.every((x) => x === 0)) return 'private'; // :: (unspecified)
+  if (zeroUpTo(7) && h[7] === 1) return 'loopback'; // ::1
+  if (zeroUpTo(5) && h[5] === 0xffff) return classifyIPv4(embeddedV4(h[6], h[7])); // ::ffff:a.b.c.d
+  if (zeroUpTo(4) && h[4] === 0xffff && h[5] === 0) return tunnelled(classifyIPv4(embeddedV4(h[6], h[7]))); // ::ffff:0:a.b.c.d (SIIT)
+  if (zeroUpTo(6)) return tunnelled(classifyIPv4(embeddedV4(h[6], h[7]))); // ::a.b.c.d (IPv4-compatible)
+  if (h[0] === 0x64 && h[1] === 0xff9b) {
+    // NAT64: 64:ff9b::/96 embeds an IPv4 address; 64:ff9b:1::/48 is local-use
+    if (h.slice(2, 6).every((x) => x === 0)) return tunnelled(classifyIPv4(embeddedV4(h[6], h[7])));
+    return 'private';
+  }
+  if (h[0] === 0x2002) return tunnelled(classifyIPv4(embeddedV4(h[1], h[2]))); // 6to4
+  if (h[0] === 0x2001 && h[1] === 0) return 'private'; // Teredo tunnelling
+  if (h[0] === 0x2001 && h[1] === 0xdb8) return 'private'; // documentation
+  if (h[0] === 0x100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return 'private'; // discard-only 100::/64
+  if ((h[0] & 0xfe00) === 0xfc00) return 'private'; // ULA fc00::/7
+  if ((h[0] & 0xffc0) === 0xfe80) return 'private'; // link-local fe80::/10
+  if ((h[0] & 0xffc0) === 0xfec0) return 'private'; // site-local fec0::/10
+  if ((h[0] & 0xff00) === 0xff00) return 'private'; // multicast
+  return 'public';
+}
+
+/**
+ * Classify an IP address string (IPv4, IPv6, bracketed IPv6).
+ * Returns null when the string is not an IP literal.
+ */
+export function classifyAddress(address: string): AddressKind | null {
+  const s = address.startsWith('[') && address.endsWith(']') ? address.slice(1, -1) : address;
+  const v4 = parseIPv4(s);
+  if (v4) return classifyIPv4(v4);
+  if (s.includes(':')) {
+    const v6 = parseIPv6(s);
+    return v6 ? classifyIPv6(v6) : 'private'; // unparseable IPv6-looking text: refuse
+  }
+  return null;
+}
+
+/** Whether an address of this kind may be contacted under the given policy. */
+export function isAddressAllowed(kind: AddressKind, allowLocalhost = false): boolean {
+  return kind === 'public' || (kind === 'loopback' && allowLocalhost);
+}
+
+/** Lower-case the URL hostname, strip IPv6 brackets and trailing dots ("localhost." → "localhost"). */
+export function normalizeHostname(hostname: string): string {
+  let h = hostname.toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  while (h.endsWith('.')) h = h.slice(0, -1);
+  return h;
+}
+
+const LOOPBACK_NAMES = new Set(['localhost', 'localhost.localdomain', 'ip6-localhost', 'ip6-loopback']);
 
 const BLOCKED_HOSTNAMES = new Set([
-  'localhost',
+  'metadata',
   'metadata.google.internal',
   'metadata.internal',
-  '169.254.169.254',
+  'instance-data',
 ]);
 
-export function validateUrl(
-  urlStr: unknown,
-  fieldName = 'url',
-  options?: { allowLocalhost?: boolean },
-): string {
+/** Name suffixes reserved for local/private networks. */
+const PRIVATE_NAME_SUFFIXES = ['.localhost', '.internal', '.local', '.home.arpa', '.lan', '.intranet', '.corp'];
+
+/** Classify a URL hostname by its text alone (IP literal or reserved name). Null = needs DNS. */
+function classifyHostnameText(host: string): AddressKind | null {
+  const ipKind = classifyAddress(host);
+  if (ipKind) return ipKind;
+  if (LOOPBACK_NAMES.has(host) || host.endsWith('.localhost')) return 'loopback';
+  if (BLOCKED_HOSTNAMES.has(host)) return 'private';
+  if (!host.includes('.')) return 'private'; // single-label names resolve via local search domains
+  if (PRIVATE_NAME_SUFFIXES.some((sfx) => host.endsWith(sfx))) return 'private';
+  return null;
+}
+
+export interface UrlPolicy {
+  /** Permit loopback (127.0.0.0/8, ::1, localhost) — e.g. a local Ollama server. Other private ranges stay blocked. */
+  allowLocalhost?: boolean;
+}
+
+export function validateUrl(urlStr: unknown, fieldName = 'url', options?: UrlPolicy): string {
   if (typeof urlStr !== 'string' || urlStr.length === 0) {
     throw new ValidationError(`${fieldName} must be a non-empty string`);
   }
@@ -86,20 +219,74 @@ export function validateUrl(
     throw new ValidationError(`${fieldName} must use http or https scheme`);
   }
 
-  // Skip SSRF checks when localhost is explicitly allowed (e.g., Ollama local LLM)
-  if (!options?.allowLocalhost) {
-    const host = parsed.hostname.toLowerCase();
-    if (BLOCKED_HOSTNAMES.has(host)) {
-      throw new ValidationError(`${fieldName} points to a blocked host`);
-    }
-    for (const pattern of PRIVATE_HOST_PATTERNS) {
-      if (pattern.test(host)) {
-        throw new ValidationError(`${fieldName} must not point to a private/internal IP`);
-      }
-    }
+  // The WHATWG URL parser already turns "0x7f.1", "2130706433" etc. into
+  // dotted IPv4 and compresses IPv6, so we classify the normalized hostname.
+  const host = normalizeHostname(parsed.hostname);
+  if (!host) throw new ValidationError(`${fieldName} has an empty host`);
+  const kind = classifyHostnameText(host);
+  if (kind && !isAddressAllowed(kind, options?.allowLocalhost)) {
+    throw new ValidationError(`${fieldName} must not point to a private/internal address`);
   }
 
   return urlStr;
+}
+
+/**
+ * validateUrl() plus a DNS check: every address the hostname resolves to must
+ * be allowed. Used before handing a URL to mcp-probe (which makes the actual
+ * connection). For requests the dashboard makes itself, use safeFetch(), which
+ * also checks the address at connect time.
+ *
+ * Fails closed: if the name cannot be resolved, the URL is refused.
+ */
+export async function assertResolvesPublic(urlStr: unknown, fieldName = 'url', options?: UrlPolicy): Promise<void> {
+  validateUrl(urlStr, fieldName, options);
+  const host = normalizeHostname(new URL(urlStr as string).hostname);
+  if (classifyHostnameText(host)) return; // IP literal or reserved name — already decided
+  let addresses: { address: string }[];
+  try {
+    addresses = await dnsLookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new ValidationError(`${fieldName} host could not be resolved`);
+  }
+  if (addresses.length === 0) throw new ValidationError(`${fieldName} host could not be resolved`);
+  for (const { address } of addresses) {
+    const kind = classifyAddress(address) ?? 'private';
+    if (!isAddressAllowed(kind, options?.allowLocalhost)) {
+      throw new ValidationError(`${fieldName} resolves to a private/internal address`);
+    }
+  }
+}
+
+/**
+ * Whether a URL is a local Ollama server: http(s) on localhost / 127.0.0.1 / [::1], port 11434.
+ * Parses the URL so query strings or paths containing "localhost:11434" don't count.
+ */
+const OLLAMA_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+
+export function isLocalOllamaUrl(urlStr: unknown): boolean {
+  if (typeof urlStr !== 'string') return false;
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    const host = normalizeHostname(u.hostname);
+    return OLLAMA_HOSTS.has(host) && u.port === '11434';
+  } catch {
+    return false;
+  }
+}
+
+/** Origin (scheme://host:port) of an http(s) URL, or null when absent/invalid. */
+export function urlOrigin(urlStr: unknown): string | null {
+  if (typeof urlStr !== 'string' || !urlStr) return null;
+  try {
+    const u = new URL(urlStr);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return `${u.protocol}//${normalizeHostname(u.hostname)}${u.port ? `:${u.port}` : ''}`;
+  } catch {
+    return null;
+  }
 }
 
 // ─── Command & args validation (stdio) ────────────────────────────────
@@ -174,6 +361,18 @@ export function validateServerConfig(body: Record<string, any>): void {
         throw new ValidationError(`auth.${field} must be a string`);
       }
     }
+  }
+}
+
+/**
+ * validateServerConfig() plus a DNS check of transport.url, so hostnames that
+ * resolve to private addresses (e.g. 127.0.0.1.nip.io) are refused. mcp-probe
+ * makes the actual connection, so this runs on save, inspect and before each run.
+ */
+export async function validateServerConfigResolved(body: Record<string, any>): Promise<void> {
+  validateServerConfig(body);
+  if (body.transport.type !== 'stdio') {
+    await assertResolvesPublic(body.transport.url, 'transport.url');
   }
 }
 

@@ -13,9 +13,12 @@ export { TaskClient } from './client/task-client.js';
 
 // Transport
 export { StdioTransport } from './transport/stdio.js';
-export { HttpTransport, HttpAuthRequiredError } from './transport/http.js';
+export { HttpTransport, HttpAuthRequiredError, setHttpTransportFetch } from './transport/http.js';
 export { SessionManager } from './transport/session.js';
-export type { MCPTransport } from './transport/types.js';
+export type { MCPTransport, FetchLike } from './transport/types.js';
+
+// LLM
+export { LLMClient, setLLMClientFetch, type LLMClientOptions } from './llm/client.js';
 
 // Suite
 export type { TestSuite, TestCase, TestRunContext } from './suite/types.js';

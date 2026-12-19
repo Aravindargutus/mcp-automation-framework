@@ -38,7 +38,9 @@ export function generateScenarioExecutionTests(
 ): TestCase[] {
   if (discovered.tools.length < MIN_TOOLS) return [];
 
-  const validToolNames = new Set(discovered.tools.map((t) => t.name));
+  // `discovered` is the callable (safe) view built by the suite. The executor
+  // only runs tools from this list, whatever the model asks for.
+  const callableToolNames = new Set(discovered.tools.map((t) => t.name));
 
   return [
     {
@@ -118,12 +120,15 @@ export function generateScenarioExecutionTests(
             }
 
             if (action === 'call_tool') {
-              const toolName = parsed.toolName as string;
-              const args = (parsed.args as Record<string, unknown>) ?? {};
+              const toolName = typeof parsed.toolName === 'string' ? parsed.toolName : String(parsed.toolName);
+              const rawArgs = parsed.args;
+              const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+                ? rawArgs as Record<string, unknown>
+                : {};
 
-              if (!validToolNames.has(toolName)) {
-                assert.warn(false, `Step ${step + 1}: invalid tool "${toolName}"`,
-                  'Tool does not exist in catalog');
+              if (!callableToolNames.has(toolName)) {
+                assert.warn(false, `Step ${step + 1}: refused tool "${toolName}"`,
+                  'Tool is not in the list of tools this test may call');
                 history.push({
                   action: {
                     step: step + 1,
@@ -134,7 +139,7 @@ export function generateScenarioExecutionTests(
                   },
                   observation: {
                     step: step + 1,
-                    response: `Tool "${toolName}" not found`,
+                    response: `Refused: tool "${toolName}" is not in the list of tools this test may call`,
                     isError: true,
                     durationMs: 0,
                   },

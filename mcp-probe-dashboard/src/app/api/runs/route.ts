@@ -2,7 +2,15 @@ import { NextResponse } from 'next/server';
 import { startRun } from '@/lib/probe-client';
 import { listRuns } from '@/lib/run-store';
 import { getServer } from '@/lib/server-store';
-import { validateServerConfig, mutationLimiter, RateLimitError, ValidationError } from '@/lib/security';
+import {
+  validateServerConfigResolved,
+  assertResolvesPublic,
+  isLocalOllamaUrl,
+  mutationLimiter,
+  RateLimitError,
+  ValidationError,
+} from '@/lib/security';
+import { getLLMConfig } from '@/lib/llm-store';
 
 export async function GET() {
   const runs = listRuns().map((r) => ({
@@ -57,7 +65,14 @@ export async function POST(req: Request) {
   // Validate each server config
   try {
     for (const server of resolvedServers) {
-      validateServerConfig(server);
+      await validateServerConfigResolved(server);
+    }
+    // startRun() uses the saved LLM config when enabled; re-check its baseUrl too.
+    const llmConfig = getLLMConfig();
+    if (llmConfig?.enabled) {
+      await assertResolvesPublic(llmConfig.baseUrl, 'llmConfig.baseUrl', {
+        allowLocalhost: isLocalOllamaUrl(llmConfig.baseUrl),
+      });
     }
   } catch (err) {
     if (err instanceof ValidationError) {
